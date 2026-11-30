@@ -41,6 +41,7 @@ define([
             this.bindThemeToggle();
             this.bindUI();
             this.bindAttachImage();
+            this.bindQuizSetup();
             this.bindImageLightbox();
             this.bindGlobalDelegation();
             this.bindContextMenuActions();
@@ -893,6 +894,7 @@ define([
                 const item = document.querySelector(`.ai-session-item[data-session-id="${sessionId}"]`);
                 const title = item?.querySelector('.ai-session-title')?.textContent.trim() ?? 'Chat';
                 const language = item?.dataset.language || '';
+                const courseId = Number(item?.dataset.courseId || 0);
                 const wasPinned = !!this.state.pinned[sessionId];
 
                 await Ajax.call([{
@@ -905,7 +907,7 @@ define([
 }
 
                 if (archived) {
-                    this.addSessionToSidebar(sessionId, title, language, wasPinned);
+                    this.addSessionToSidebar(sessionId, title, language, wasPinned, courseId);
                     const input = document.getElementById('ai-message-input');
                     const sendBtn = document.getElementById('ai-send-btn');
                     if (input) {
@@ -915,7 +917,7 @@ define([
  sendBtn.disabled = false;
 }
                 } else {
-                    this.addSessionToArchive(sessionId, title, language, wasPinned);
+                    this.addSessionToArchive(sessionId, title, language, wasPinned, courseId);
                     if (this.state.sessionId === sessionId) {
                         this.state.sessionId = null;
                         document.getElementById('ai-messages-container').innerHTML = '';
@@ -1283,6 +1285,11 @@ define([
 }
 
             this.setActiveLanguage(item?.dataset.language || '');
+            // The picker shows the course of the opened chat (quizzes and
+            // answers use that course).
+            if (item) {
+                this.showCourse(Number(item.dataset.courseId || 0));
+            }
 
             const messages = await this.loadThread(sessionId, {versionNav: false});
 
@@ -1322,17 +1329,35 @@ define([
 }
         },
 
+        // Shows a course in the sidebar picker without the change handler
+        // (the chat already belongs to that course).
+        showCourse(courseId) {
+            const dropdown = document.getElementById('ai-course-dropdown');
+            const label = document.getElementById('ai-course-current-label');
+            const option = dropdown?.querySelector(`.ai-course-option[data-course-id="${courseId}"]`);
+            if (!option) {
+                return; // A course the student is no longer enrolled in: leave the picker as it is
+            }
+            this.state.courseId = courseId;
+            dropdown.querySelectorAll('.ai-course-option').forEach(o => o.classList.remove('selected'));
+            option.classList.add('selected');
+            if (label) {
+                label.textContent = option.querySelector('.ai-course-option-label').textContent.trim();
+            }
+        },
+
         formatTime(date) {
             const h = date.getHours();
             const m = date.getMinutes().toString().padStart(2, '0');
             return `${h}:${m}`;
         },
 
-        renderSessionItem(sessionId, title, language, pinned) {
+        renderSessionItem(sessionId, title, language, pinned, courseId = this.state.courseId) {
             const el = document.createElement('div');
             el.className = 'ai-session-item active';
             el.dataset.sessionId = sessionId;
             el.dataset.language = language || '';
+            el.dataset.courseId = String(courseId || 0);
             el.innerHTML = `
                 <span class="ai-session-lang-badge" data-language="${language || ''}">${language || ''}</span>
                 <span class="ai-session-title">${title}</span>
@@ -1344,9 +1369,9 @@ define([
             return el;
         },
 
-        addSessionToSidebar(sessionId, title, language = '', pinned = false) {
+        addSessionToSidebar(sessionId, title, language = '', pinned = false, courseId = this.state.courseId) {
             document.querySelectorAll('.ai-session-item').forEach(e => e.classList.remove('active'));
-            const el = this.renderSessionItem(sessionId, title, language, pinned);
+            const el = this.renderSessionItem(sessionId, title, language, pinned, courseId);
 
             if (pinned) {
                 this.removePinnedEmptyState();
@@ -1356,7 +1381,7 @@ define([
             }
         },
 
-        addSessionToArchive(sessionId, title, language = '', pinned = false) {
+        addSessionToArchive(sessionId, title, language = '', pinned = false, courseId = this.state.courseId) {
             const dropdown = document.getElementById('ai-archive-dropdown');
             if (!dropdown) {
  return;
@@ -1367,7 +1392,7 @@ define([
  empty.remove();
 }
 
-            const el = this.renderSessionItem(sessionId, title, language, pinned);
+            const el = this.renderSessionItem(sessionId, title, language, pinned, courseId);
             el.className = 'ai-session-item ai-session-archived';
             dropdown.prepend(el);
         },
@@ -1876,6 +1901,13 @@ scale = 2;
 }
                 input.value = '';
                 input.style.height = 'auto';
+                // "Teste mich zu ...", "Make me a quiz about this chat", "Проверь меня по ..."
+                // start a quiz instead of a normal answer.
+                const quizRequest = this.state.pendingImage ? null : this.detectQuizRequest(message);
+                if (quizRequest) {
+                    this.startQuiz(quizRequest);
+                    return;
+                }
                 this.sendMessageStream(message);
             };
 
@@ -2513,6 +2545,10 @@ scale = 2;
 
             const pending = [];
             messages.forEach(msg => {
+                if (msg.content_type === 'quiz' || msg.content_type === 'quiz_request') {
+                    this.appendQuizMessage(msg);
+                    return;
+                }
                 const wrap = this.appendMessage(msg.role, msg.content, msg.created_at, msg.image_url, msg.id);
                 if (msg.translation_pending && msg.id) {
                     wrap.classList.add('ai-message--translating');
@@ -2706,6 +2742,518 @@ scale = 2;
             this.bindMessageActions(wrap);
             this.scrollToBottom();
             return wrap;
+        },
+
+        // =========================
+        // QUIZ (self-study). A quiz is two messages: the student's request
+        // (content_type "quiz_request") and the quiz itself ("quiz"). The
+        // quiz data comes as JSON (quiz_json); right answers, explanations
+        // and sources of a question only arrive after it was answered — the
+        // backend checks every answer (local_ai_system_answer_quiz).
+        // =========================
+
+        // UI texts (English like the rest of the interface; the quiz
+        // content itself is in the quiz language).
+        QUIZ_TEXT: {
+            quiz: 'Quiz',
+            questions: (n) => `${n} questions`,
+            wholeCourse: 'whole course',
+            wholeCourseLabel: 'Whole course',
+            thisChat: 'about this chat',
+            questionOf: (i, n) => `Question ${i} of ${n}`,
+            check: 'Check',
+            checking: 'Checking…',
+            result: 'Show result',
+            previous: 'Previous',
+            forward: 'Next',
+            correct: 'Correct.',
+            wrong: 'Not quite.',
+            chooseFirst: 'Choose an answer first',
+            checkFailed: 'Your answer couldn\'t be checked. Try again.',
+            scoreOf: (k, n) => `${k} of ${n}`,
+            scoreLabel: 'correct',
+            toReview: 'To review',
+            allCorrect: 'All answers correct.',
+            review: 'Review answers',
+            broken: 'This quiz can\'t be shown.',
+            creating: 'Creating your quiz… this takes about 10–30 seconds.',
+            errors: {
+                no_material: 'No course material was found for this topic. Try another topic or the whole course.',
+                empty_chat: 'This chat has no messages to make a quiz about yet. Choose "Whole course" instead.',
+                no_course: 'Choose a course first: quizzes are made from course materials.',
+                generic: 'The quiz couldn\'t be created. Try again.',
+            },
+        },
+
+        // Word before the source card, in the quiz language: renderSourceCards()
+        // takes the page abbreviation (S. / с. / p.) from it.
+        quizSourceWord(language) {
+            return ({de: 'Quelle', ru: 'Источник', uk: 'Джерело'})[language] || 'Source';
+        },
+
+        escapeHtml(text) {
+            return String(text ?? '').replace(/[&<>"']/g, c => ({
+                '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+            })[c]);
+        },
+
+        appendQuizMessage(msg) {
+            let data = null;
+            try {
+                data = JSON.parse(msg.quiz_json || 'null');
+            } catch (e) {
+                Log.error('[ChatBot] Invalid quiz_json for message', msg.id, e);
+            }
+
+            const wrap = this.appendMessage(msg.role, '', msg.created_at, null, msg.id);
+            wrap.dataset.contentType = msg.content_type;
+            // No edit / copy / regenerate on quiz messages (regenerate = new quiz comes later).
+            wrap.querySelector('.ai-message-actions').innerHTML = '';
+            const content = wrap.querySelector('.ai-message-content');
+            content.innerHTML = '';
+
+            if (msg.content_type === 'quiz_request') {
+                wrap.classList.add('ai-message--quiz-request');
+                content.appendChild(this.quizRequestChip(data || {}));
+            } else {
+                wrap.classList.add('ai-message--quiz');
+                if (data && Array.isArray(data.questions) && data.questions.length) {
+                    this.renderQuiz(content, data, msg.id);
+                } else {
+                    content.textContent = this.QUIZ_TEXT.broken;
+                }
+            }
+            return wrap;
+        },
+
+        // The student's side: "Quiz · 5 questions · PtL-Anlagen".
+        quizRequestChip(request) {
+            const T = this.QUIZ_TEXT;
+            const what = request.topic || (request.scope === 'chat' ? T.thisChat : T.wholeCourse);
+            const chip = document.createElement('span');
+            chip.className = 'ai-quiz-request';
+            chip.innerHTML = '<i class="fa fa-graduation-cap" aria-hidden="true"></i>'
+                + `<span>${this.escapeHtml([T.quiz, request.count ? T.questions(request.count) : '', what]
+                    .filter(Boolean).join(' · '))}</span>`;
+            return chip;
+        },
+
+        renderQuiz(contentEl, quiz, messageId) {
+            const card = document.createElement('div');
+            card.className = 'ai-quiz';
+            contentEl.appendChild(card);
+
+            const firstOpen = quiz.questions.findIndex(q => !q.answer);
+            const view = {
+                quiz,
+                messageId,
+                current: firstOpen === -1 ? 'summary' : firstOpen,
+                selected: null,
+                busy: false,
+                error: '',
+            };
+            card.quizView = view;
+            card.addEventListener('click', (e) => this.onQuizClick(e, card));
+            this.drawQuiz(card);
+        },
+
+        drawQuiz(card) {
+            const view = card.quizView;
+            const quiz = view.quiz;
+            const T = this.QUIZ_TEXT;
+            const esc = (t) => this.escapeHtml(t);
+            const total = quiz.questions.length;
+            const isSummary = view.current === 'summary';
+
+            const steps = quiz.questions.map((q, i) => {
+                const state = q.answer ? (q.is_correct ? ' is-correct' : ' is-wrong') : '';
+                const current = i === view.current ? ' is-current' : '';
+                return `<button type="button" class="ai-quiz-step${state}${current}" data-step="${i}"`
+                    + ` aria-label="${esc(T.questionOf(i + 1, total))}"></button>`;
+            }).join('');
+
+            const title = [T.quiz, quiz.topic].filter(Boolean).join(' · ');
+            const head = `<div class="ai-quiz-head">`
+                + `<span class="ai-quiz-title"><i class="fa fa-graduation-cap" aria-hidden="true"></i>${esc(title)}</span>`
+                + `<span class="ai-quiz-count">${isSummary ? '' : esc(T.questionOf(view.current + 1, total))}</span>`
+                + `</div><div class="ai-quiz-progress">${steps}</div>`;
+
+            card.innerHTML = head + `<div class="ai-quiz-body">${isSummary ? this.quizSummaryHtml(quiz) : ''}</div>`;
+            if (!isSummary) {
+                card.querySelector('.ai-quiz-body').appendChild(this.quizQuestionEl(view));
+            }
+        },
+
+        quizQuestionEl(view) {
+            const T = this.QUIZ_TEXT;
+            const esc = (t) => this.escapeHtml(t);
+            const q = view.quiz.questions[view.current];
+            const answered = Array.isArray(q.answer);
+            const el = document.createElement('div');
+
+            const options = q.options.map((text, i) => {
+                let cls = '';
+                if (answered) {
+                    if ((q.correct || []).includes(i)) {
+                        cls = ' is-correct';
+                    } else if (q.answer.includes(i)) {
+                        cls = ' is-wrong';
+                    }
+                } else if (view.selected === i) {
+                    cls = ' is-selected';
+                }
+                const checked = answered ? q.answer.includes(i) : view.selected === i;
+                return `<button type="button" class="ai-quiz-option${cls}" data-option="${i}" role="radio"`
+                    + ` aria-checked="${checked}"${answered ? ' disabled' : ''}>`
+                    + `<span class="ai-quiz-key">${'ABCDEF'[i]}</span>`
+                    + `<span class="ai-quiz-option-text">${esc(text)}</span></button>`;
+            }).join('');
+
+            const qs = view.quiz.questions;
+            const finishedAll = qs.every(x => x.answer);
+            // Main button: "Check" for an open question, "Show result" once
+            // everything is answered; moving on is done with Next below.
+            let action = '';
+            if (!answered) {
+                action = `<button type="button" class="ai-quiz-btn ai-quiz-btn--primary" data-action="check"`
+                    + `${view.busy ? ' disabled' : ''}>${esc(view.busy ? T.checking : T.check)}</button>`;
+            } else if (finishedAll) {
+                action = `<button type="button" class="ai-quiz-btn ai-quiz-btn--primary" data-action="result">`
+                    + `${esc(T.result)}</button>`;
+            }
+            // Free navigation: previous / next question in order (also to
+            // questions not answered yet). The result is opened with the main
+            // button once everything is answered.
+            const last = view.current === qs.length - 1;
+            let nav = '';
+            if (view.current > 0) {
+                nav += `<button type="button" class="ai-quiz-btn ai-quiz-btn--ghost" data-nav="-1">`
+                    + `<i class="fa fa-chevron-left" aria-hidden="true"></i>${esc(T.previous)}</button>`;
+            }
+            if (!last) {
+                nav += `<button type="button" class="ai-quiz-btn ai-quiz-btn--ghost" data-nav="1">`
+                    + `${esc(T.forward)}<i class="fa fa-chevron-right" aria-hidden="true"></i></button>`;
+            }
+
+            el.innerHTML = `<p class="ai-quiz-question">${esc(q.question)}</p>`
+                + `<div class="ai-quiz-options" role="radiogroup">${options}</div>`
+                + `<div class="ai-quiz-error" role="alert">${esc(view.error)}</div>`
+                + `<div class="ai-quiz-feedback"></div>`
+                + `<div class="ai-quiz-actions"><div class="ai-quiz-nav">${nav}</div>${action}</div>`;
+
+            if (answered) {
+                const feedback = el.querySelector('.ai-quiz-feedback');
+                feedback.innerHTML = `<p><strong class="${q.is_correct ? 'is-correct' : 'is-wrong'}">`
+                    + `${esc(q.is_correct ? T.correct : T.wrong)}</strong> ${esc(q.explanation || '')}</p>`;
+                if (q.source) {
+                    // Same source card as in normal answers.
+                    const src = document.createElement('div');
+                    src.innerHTML = this.renderMarkdown(`${this.quizSourceWord(view.quiz.language)}: ${q.source}`);
+                    this.renderSourceCards(src);
+                    feedback.appendChild(src);
+                }
+            }
+            return el;
+        },
+
+        quizSummaryHtml(quiz) {
+            const T = this.QUIZ_TEXT;
+            const esc = (t) => this.escapeHtml(t);
+            const total = quiz.questions.length;
+            const score = quiz.questions.filter(q => q.is_correct).length;
+            const wrong = quiz.questions.map((q, i) => ({q, i})).filter(x => x.q.answer && !x.q.is_correct);
+
+            let html = `<div class="ai-quiz-score"><span class="ai-quiz-score-num">${esc(T.scoreOf(score, total))}</span>`
+                + `<span class="ai-quiz-score-label">${esc(T.scoreLabel)}</span></div>`;
+            if (wrong.length) {
+                html += `<div class="ai-quiz-review-label">${esc(T.toReview)}</div><div class="ai-quiz-review">`
+                    + wrong.map(x => `<button type="button" class="ai-quiz-review-item" data-step="${x.i}">`
+                        + `<span>${x.i + 1}.</span> ${esc(x.q.question)}</button>`).join('')
+                    + `</div>`;
+            } else {
+                html += `<p class="ai-quiz-all-correct">${esc(T.allCorrect)}</p>`;
+            }
+            html += `<div class="ai-quiz-actions"><button type="button" class="ai-quiz-btn" data-step="0">`
+                + `${esc(T.review)}</button></div>`;
+            return html;
+        },
+
+        onQuizClick(e, card) {
+            const view = card.quizView;
+            const option = e.target.closest('.ai-quiz-option');
+            const step = e.target.closest('[data-step]');
+            const nav = e.target.closest('[data-nav]');
+            const action = e.target.closest('[data-action]')?.dataset.action;
+
+            if (option && !option.disabled && !view.busy) {
+                view.selected = Number(option.dataset.option);
+                view.error = '';
+                this.drawQuiz(card);
+            } else if (step) {
+                view.current = Number(step.dataset.step);
+                view.selected = null;
+                view.error = '';
+                this.drawQuiz(card);
+            } else if (nav && !view.busy) {
+                const target = view.current + Number(nav.dataset.nav);
+                view.current = target >= view.quiz.questions.length ? 'summary' : Math.max(0, target);
+                view.selected = null;
+                view.error = '';
+                this.drawQuiz(card);
+            } else if (action === 'check') {
+                this.submitQuizAnswer(card);
+            } else if (action === 'result') {
+                view.current = 'summary';
+                this.drawQuiz(card);
+            }
+        },
+
+        async submitQuizAnswer(card) {
+            const view = card.quizView;
+            if (view.busy) {
+                return;
+            }
+            if (view.selected === null) {
+                view.error = this.QUIZ_TEXT.chooseFirst;
+                this.drawQuiz(card);
+                return;
+            }
+            view.busy = true;
+            view.error = '';
+            this.drawQuiz(card);
+
+            try {
+                const res = await Ajax.call([{
+                    methodname: 'local_ai_system_answer_quiz',
+                    args: {
+                        session_id: this.state.sessionId,
+                        message_id: view.messageId,
+                        question_index: view.current,
+                        answer: [view.selected],
+                    }
+                }])[0];
+                if (res.error) {
+                    throw new Error(res.error + ': ' + (res.error_message || ''));
+                }
+                view.quiz = JSON.parse(res.quiz_json);
+                view.selected = null;
+            } catch (e) {
+                Log.error('[ChatBot] Quiz answer failed', e);
+                view.error = this.QUIZ_TEXT.checkFailed;
+            } finally {
+                view.busy = false;
+                this.drawQuiz(card);
+            }
+        },
+
+        // ---------- Starting a quiz: button + setup popover, or a request in the chat ----------
+
+        bindQuizSetup() {
+            const btn = document.getElementById('ai-quiz-btn');
+            const box = document.getElementById('ai-quiz-setup');
+            if (!btn || !box) {
+                return;
+            }
+            const close = () => {
+                box.classList.add('hidden');
+                btn.setAttribute('aria-expanded', 'false');
+            };
+            const open = () => {
+                // Which course the quiz is about: the one chosen in the sidebar
+                // ("Whole course (PtX-Lab-Challenge)"), or all courses of the student.
+                const courseChip = box.querySelector('[data-group="scope"] [data-value="course"]');
+                const courseName = (document.getElementById('ai-course-current-label')?.textContent || '').trim();
+                courseChip.textContent = this.state.courseId && courseName
+                    ? `${this.QUIZ_TEXT.wholeCourseLabel} (${courseName})`
+                    : (courseName || this.QUIZ_TEXT.wholeCourseLabel);
+                courseChip.title = courseChip.textContent;
+
+                // "This chat" only makes sense when the chat has messages.
+                const hasText = !!document.querySelector('#ai-messages-container .ai-message:not([data-content-type])');
+                const chatChip = document.getElementById('ai-quiz-scope-chat');
+                chatChip.hidden = !hasText;
+                if (!hasText && chatChip.classList.contains('is-on')) {
+                    chatChip.classList.remove('is-on');
+                    box.querySelector('[data-group="scope"] [data-value="course"]').classList.add('is-on');
+                }
+                box.classList.remove('hidden');
+                btn.setAttribute('aria-expanded', 'true');
+                document.getElementById('ai-quiz-topic').focus();
+            };
+
+            btn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                if (this.state.isStreaming) {
+                    return;
+                }
+                if (box.classList.contains('hidden')) {
+                    open();
+                } else {
+                    close();
+                }
+            });
+            box.addEventListener('click', (e) => {
+                e.stopPropagation();
+                const chip = e.target.closest('.ai-quiz-chip');
+                if (chip) {
+                    chip.parentElement.querySelectorAll('.ai-quiz-chip').forEach(c => c.classList.remove('is-on'));
+                    chip.classList.add('is-on');
+                }
+            });
+            document.addEventListener('click', close);
+            box.addEventListener('keydown', (e) => {
+                if (e.key === 'Escape') {
+                    close();
+                    btn.focus();
+                } else if (e.key === 'Enter' && e.target.id === 'ai-quiz-topic') {
+                    e.preventDefault();
+                    document.getElementById('ai-quiz-start').click();
+                }
+            });
+            document.getElementById('ai-quiz-cancel').addEventListener('click', close);
+            document.getElementById('ai-quiz-start').addEventListener('click', () => {
+                const value = (group) => box.querySelector(`[data-group="${group}"] .is-on`)?.dataset.value;
+                const topicInput = document.getElementById('ai-quiz-topic');
+                const request = {
+                    scope: value('scope') === 'chat' ? 'chat' : 'course',
+                    count: Number(value('count')) || 5,
+                    topic: topicInput.value.trim() || null,
+                };
+                topicInput.value = '';
+                close();
+                this.startQuiz(request);
+            });
+        },
+
+        /**
+         * Is this chat message a request for a quiz? Returns {scope, count, topic}
+         * or null. Only clear requests count ("Teste mich zu X", "Make me a quiz
+         * about this chat", "Проверь меня по теме X", "Quiz: X"); a question
+         * ABOUT quizzes or tests ("Was ist ein Quiz?") is answered normally.
+         *
+         * @param {string} text The chat message
+         * @returns {Object|null} {scope, count, topic} or null
+         */
+        detectQuizRequest(text) {
+            const COUNTS = [3, 5, 10, 20];
+            const t = text.trim();
+            const intent = new RegExp(
+                '^(?:bitte\\s+|please\\s+|пожалуйста,?\\s+|будь ласка,?\\s+)?(?:'
+                + '(?:kannst du\\s+(?:mir\\s+)?|can you\\s+(?:give\\s+me\\s+|make\\s+me\\s+)?)?'
+                + '(?:mach|mache|erstell|erstelle|gib|make|create|give|generate|сделай|создай|дай|составь|зроби|створи|склади)'
+                + '\\s+(?:mir\\s+|me\\s+|мне\\s+|мені\\s+)?(?:(?:ein(?:en)?|a|an)\\s+)?(?:quiz|test|тест|квиз|квіз)\\p{L}*'
+                + '|(?:teste|prüfe|quizz?e|test|quiz|проверь|протестируй|перевір|протестуй)\\s+(?:mich|me|меня|мене)(?![\\p{L}])'
+                + '|(?:quiz|тест|квиз|квіз)\\s*(?::|$))',
+                'iu'
+            );
+            const m = intent.exec(t);
+            if (!m) {
+                return null;
+            }
+            let rest = t.slice(m[0].length);
+
+            let count = 5;
+            const c = new RegExp('(?:(?:mit|with|aus|из|с|із|з|of|in)\\s+)?(\\d+)\\s*'
+                + '(?:fragen|questions?|вопрос\\p{L}*|питан\\p{L}*)', 'iu').exec(rest);
+            if (c) {
+                const n = Number(c[1]);
+                count = COUNTS.reduce((a, b) => (Math.abs(b - n) < Math.abs(a - n) ? b : a));
+                rest = rest.replace(c[0], ' ');
+            }
+
+            let scope = 'course';
+            const sc = new RegExp(
+                '(?:(?:zu|über|zum|on|about|по|про|за|з)\\s+)?'
+                + '(?:diese[mnrs]?|unsere[mnrs]?|this|our|этому|этот|нашему|нашем|цьому|цей|нашому)\\s+'
+                + '(?:chat|gespräch|conversation|чат\\p{L}*|разговор\\p{L}*|розмов\\p{L}*)',
+                'iu'
+            ).exec(rest);
+            if (sc) {
+                scope = 'chat';
+                rest = rest.replace(sc[0], ' ');
+            }
+
+            const topic = rest
+                .replace(/^[\s,:;.\-–—]+/u, '')
+                .replace(new RegExp('^(?:zu[mr]?|über|on|about|by|по|про|на тему|з|із|за)(?![\\p{L}])\\s*'
+                    + '(?:(?:dem|der|den|die|das|the|теме|темі)(?![\\p{L}]))?\\s*', 'iu'), '')
+                .replace(/[\s?!.,:;]+$/u, '')
+                .trim();
+            return {scope, count, topic: topic || null};
+        },
+
+        /** The chat language chosen in the header ("" = original). */
+        currentChatLanguage() {
+            return document.querySelector('#ai-language-dropdown .ai-language-option.selected')?.dataset.language || '';
+        },
+
+        async startQuiz({scope = 'course', count = 5, topic = null} = {}) {
+            if (this.state.isStreaming) {
+                return;
+            }
+            const T = this.QUIZ_TEXT;
+            this.state.isStreaming = true; // Blocks sending while the quiz is generated
+            this.updateUIState();
+
+            // Placeholders until the backend answers (replaced by the saved messages).
+            const container = document.getElementById('ai-messages-container');
+            const userWrap = this.appendMessage('user', '', null, null, null);
+            userWrap.querySelector('.ai-message-actions').innerHTML = '';
+            const userContent = userWrap.querySelector('.ai-message-content');
+            userContent.innerHTML = '';
+            userContent.appendChild(this.quizRequestChip({scope, count, topic}));
+            const bubble = this.createAssistantBubble();
+            const botWrap = bubble.closest('.ai-message');
+            botWrap.querySelector('.ai-message-actions').innerHTML = '';
+            bubble.insertAdjacentHTML('beforeend', `<span class="ai-quiz-creating">${this.escapeHtml(T.creating)}</span>`);
+            this.scrollToBottom();
+
+            try {
+                const sessionId = await this.ensureSession();
+                if (!sessionId) {
+                    throw new Error('no session');
+                }
+                this.setCourseLock(true);
+
+                const res = await Ajax.call([{
+                    methodname: 'local_ai_system_create_quiz',
+                    args: {
+                        session_id: sessionId,
+                        scope,
+                        count,
+                        topic: topic || '',
+                        language: this.currentChatLanguage(),
+                    }
+                }])[0];
+
+                if (res.error) {
+                    Log.warn('[ChatBot] Quiz not created:', res.error, res.error_message);
+                    userWrap.remove();
+                    bubble.innerHTML = '';
+                    bubble.textContent = T.errors[res.error] || T.errors.generic;
+                    botWrap.classList.add('ai-message--quiz-error');
+                    return;
+                }
+
+                userWrap.remove();
+                botWrap.remove();
+                this.appendQuizMessage(res.request);
+                const quizWrap = this.appendQuizMessage(res.quiz);
+                if (res.title) {
+                    this.applyGeneratedTitle(res.title);
+                }
+                quizWrap.scrollIntoView({block: 'start', behavior: 'smooth'});
+            } catch (e) {
+                Log.error('[ChatBot] Quiz creation failed', e);
+                userWrap.remove();
+                bubble.innerHTML = '';
+                bubble.textContent = T.errors.generic;
+                botWrap.classList.add('ai-message--quiz-error');
+            } finally {
+                this.state.isStreaming = false;
+                this.updateUIState();
+                container.dispatchEvent(new Event('scroll'));
+            }
         },
 
         createAssistantBubble() {

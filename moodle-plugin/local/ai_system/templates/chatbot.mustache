@@ -59,7 +59,7 @@
           <p class="ai-sb-group-label">{{#str}} today, local_ai_system {{/str}}</p>
           <div id="ai-sb-today">
             {{#sessions}}
-            <div class="ai-session-item" data-session-id="{{session_id}}" data-language="{{language}}" data-created-at="{{created_at}}">
+            <div class="ai-session-item" data-session-id="{{session_id}}" data-language="{{language}}" data-course-id="{{course_id}}" data-created-at="{{created_at}}">
               <span class="ai-session-lang-badge" data-language="{{language}}">{{language}}</span>
               <span class="ai-session-title">{{title}}</span>
               <i class="fa fa-star ai-session-pin-icon hidden" aria-hidden="true"></i>
@@ -93,7 +93,7 @@
       <div class="ai-archive-dropdown hidden" id="ai-archive-dropdown">
         <div class="ai-archive-head">{{#str}} archive, local_ai_system {{/str}}</div>
         {{#archived_sessions}}
-        <div class="ai-session-item ai-session-archived" data-session-id="{{session_id}}" data-language="{{language}}">
+        <div class="ai-session-item ai-session-archived" data-session-id="{{session_id}}" data-language="{{language}}" data-course-id="{{course_id}}">
           <span class="ai-session-lang-badge" data-language="{{language}}">{{language}}</span>
           <span class="ai-session-title">{{title}}</span>
           <i class="fa fa-star ai-session-pin-icon hidden" aria-hidden="true"></i>
@@ -207,6 +207,28 @@
     </div>
 
     <div class="ai-chatbot-input-area">
+      {{! Quiz setup, opened by the graduation-cap button (chatbot.js: bindQuizSetup) }}
+      <div class="ai-quiz-setup hidden" id="ai-quiz-setup" role="dialog" aria-labelledby="ai-quiz-setup-title">
+        <div class="ai-quiz-setup-title" id="ai-quiz-setup-title"><i class="fa fa-graduation-cap" aria-hidden="true"></i>New quiz</div>
+        <div class="ai-quiz-setup-label">Questions about</div>
+        <div class="ai-quiz-chips" data-group="scope">
+          <button type="button" class="ai-quiz-chip is-on" data-value="course">Whole course</button>
+          <button type="button" class="ai-quiz-chip" data-value="chat" id="ai-quiz-scope-chat">This chat</button>
+        </div>
+        <label class="ai-quiz-setup-label" for="ai-quiz-topic">Topic (optional)</label>
+        <input type="text" id="ai-quiz-topic" class="ai-quiz-topic" maxlength="300" placeholder="Any topic of the course">
+        <div class="ai-quiz-setup-label">Number of questions</div>
+        <div class="ai-quiz-chips" data-group="count">
+          <button type="button" class="ai-quiz-chip" data-value="3">3</button>
+          <button type="button" class="ai-quiz-chip is-on" data-value="5">5</button>
+          <button type="button" class="ai-quiz-chip" data-value="10">10</button>
+          <button type="button" class="ai-quiz-chip" data-value="20">20</button>
+        </div>
+        <div class="ai-quiz-setup-actions">
+          <button type="button" class="ai-quiz-btn ai-quiz-btn--ghost" id="ai-quiz-cancel">Cancel</button>
+          <button type="button" class="ai-quiz-btn ai-quiz-btn--primary" id="ai-quiz-start">Start quiz</button>
+        </div>
+      </div>
       <div class="ai-image-preview hidden" id="ai-image-preview">
         <img id="ai-image-preview-thumb" src="" alt="" />
         <span class="ai-image-preview-name" id="ai-image-preview-name"></span>
@@ -218,6 +240,9 @@
         <input type="file" id="ai-image-input" accept="image/jpeg,image/png,image/webp,image/gif" hidden>
         <button class="ai-attach-btn" id="ai-attach-btn" aria-label="Attach image" title="{{#str}} attach_image, local_ai_system {{/str}}">
           <i class="fa fa-paperclip" aria-hidden="true"></i>
+        </button>
+        <button class="ai-attach-btn" id="ai-quiz-btn" aria-label="New quiz" title="Quiz" aria-haspopup="dialog" aria-expanded="false">
+          <i class="fa fa-graduation-cap" aria-hidden="true"></i>
         </button>
         <textarea id="ai-message-input"
                   class="ai-textarea"
