@@ -12,7 +12,8 @@ from settings import settings
 from chatbot.schemas import MessageResponse
 
 from chatbot.services.image_storage import ImageStorage
-from chatbot.quiz.service import quiz_request_view, quiz_view, text_for_llm
+from chatbot.quiz.service import quiz_request_view, quiz_view, text_for_llm, translate_quiz_content
+from chatbot.quiz.schemas import Quiz
 
 
 # How many translation LLM calls may run at the same time when a session
@@ -53,6 +54,13 @@ class MessageService:
         # (e.g. scripts that build a MessageService without one).
         self.quiz_repo = quiz_repo
         self._quiz_answers: dict = {}
+
+    def _llm_text(self, m) -> str:
+        """A message as the chat model sees it in the history (quizzes with the student's answers)."""
+        answers = None
+        if getattr(m, "content_type", "text") == "quiz" and self.quiz_repo is not None:
+            answers = self.quiz_repo.get_answers([m.id]).get(m.id, [])
+        return text_for_llm(m, answers)
 
     # =========================
     # GET SESSION MESSAGES 
@@ -135,8 +143,14 @@ class MessageService:
 
     def _cached_or_pending(self, message, target_language: str | None) -> tuple[str, bool]:
         """(content to show now, still needs translating?) — never calls the LLM."""
-        if (message.content_type or "text") != "text":
-            return message.content, False   # quizzes: not translated (yet)
+        content_type = message.content_type or "text"
+        if content_type == "quiz_request":
+            return message.content, False
+        if content_type == "quiz":
+            if not target_language or self._quiz_language(message) == target_language:
+                return message.content, False
+            cached = self.translation_repo.get(message.id, target_language)
+            return (cached.content, False) if cached else (message.content, True)
         if not target_language:
             return message.content, False
         cached = self.translation_repo.get(message.id, target_language)
@@ -154,7 +168,7 @@ class MessageService:
             answers = getattr(self, "_quiz_answers", {}).get(m.id)
             if answers is None and self.quiz_repo is not None:
                 answers = self.quiz_repo.get_answers([m.id]).get(m.id, [])
-            quiz, content = quiz_view(m, answers), ""
+            quiz, content = quiz_view(m, answers, content if content and content != m.content else None), ""
         elif content_type == "quiz_request":
             quiz, content = quiz_request_view(m), ""
         return MessageResponse(
@@ -185,9 +199,28 @@ class MessageService:
     # =========================
     # TRANSLATE ONE MESSAGE
     # =========================
+    @staticmethod
+    def _quiz_language(message) -> str | None:
+        try:
+            return Quiz.from_json(message.content).language
+        except Exception:
+            return None
+
     async def _translate_message(self, message, target_language: str | None) -> str:
-        if not target_language or (message.content_type or "text") != "text":
+        content_type = message.content_type or "text"
+        if not target_language or content_type == "quiz_request":
             return message.content
+        if content_type == "quiz":
+            if self._quiz_language(message) == target_language:
+                return message.content
+            cached = self.translation_repo.get(message.id, target_language)
+            if cached:
+                return cached.content
+            translated, complete = await translate_quiz_content(
+                self.translator.llm, self.translator.model, message.content, target_language)
+            if complete and translated != message.content:
+                self.translation_repo.create(message.id, target_language, translated)
+            return translated
 
         cached = self.translation_repo.get(message.id, target_language)
         if cached:
@@ -305,7 +338,7 @@ class MessageService:
         user_message = await self.create_user_message(session_id, content, image_path=image_path, parent_id=parent_id)
         history = await self.get_session_messages(session_id)
 
-        history_dicts = [{"role": m.role, "content": text_for_llm(m)} for m in history]
+        history_dicts = [{"role": m.role, "content": self._llm_text(m)} for m in history]
         if image_base64:
             history_dicts[-1] = {
                 "role": "user",
@@ -371,7 +404,7 @@ class MessageService:
         result["user_message_id"] = user_message.id
 
         raw_history = await self.get_session_messages(session_id)
-        history = [{"role": msg.role, "content": text_for_llm(msg)} for msg in raw_history]
+        history = [{"role": msg.role, "content": self._llm_text(msg)} for msg in raw_history]
 
         if image_base64:
             history[-1] = {
@@ -464,7 +497,7 @@ class MessageService:
         )
 
         history = await self.get_session_messages(session_id)  # active thread, now ending at new_user_message
-        history_dicts = [{"role": m.role, "content": text_for_llm(m)} for m in history]
+        history_dicts = [{"role": m.role, "content": self._llm_text(m)} for m in history]
 
         full_response = ""
         _STOP_REQUESTED.discard(session_id)
@@ -531,7 +564,7 @@ class MessageService:
             session, collection_name, relevant_course_ids
         )
 
-        history_dicts = [{"role": m.role, "content": text_for_llm(m)} for m in history]
+        history_dicts = [{"role": m.role, "content": self._llm_text(m)} for m in history]
 
         full_response = ""
         try:

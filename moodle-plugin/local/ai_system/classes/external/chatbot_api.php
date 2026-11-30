@@ -514,16 +514,22 @@ class chatbot_api extends external_api {
         $service = new \local_ai_system\chatbot\service();
         $message = $service->translate_message($params['session_id'], (int) $params['message_id'], (int) $USER->id);
 
-        return [
+        $result = [
             'id'      => (int) ($message['id'] ?? $params['message_id']),
             'content' => (string) ($message['content'] ?? ''),
         ];
+        // A quiz is translated as a whole: its data comes as quiz_json.
+        if (isset($message['quiz_json'])) {
+            $result['quiz_json'] = $message['quiz_json'];
+        }
+        return $result;
     }
 
     public static function translate_message_returns() {
         return new external_single_structure([
-            'id'      => new external_value(PARAM_INT, 'Message ID'),
-            'content' => new external_value(PARAM_RAW, 'Message text in the session language'),
+            'id'        => new external_value(PARAM_INT, 'Message ID'),
+            'content'   => new external_value(PARAM_RAW, 'Message text in the session language'),
+            'quiz_json' => new external_value(PARAM_RAW, 'Translated quiz (quiz messages only)', VALUE_OPTIONAL),
         ]);
     }
 
@@ -663,6 +669,47 @@ class chatbot_api extends external_api {
         return new external_single_structure([
             'result_json'   => new external_value(PARAM_RAW, 'The answered question (right option, explanation, source) as JSON', VALUE_OPTIONAL),
             'quiz_json'     => new external_value(PARAM_RAW, 'The whole quiz with all answers so far as JSON', VALUE_OPTIONAL),
+            'error'         => new external_value(PARAM_ALPHANUMEXT, 'Error code', VALUE_OPTIONAL),
+            'error_message' => new external_value(PARAM_TEXT, 'Error text from the backend', VALUE_OPTIONAL),
+        ]);
+    }
+
+    // =========================
+    // QUIZ - RETRY MISTAKES
+    // =========================
+    public static function retry_quiz_parameters() {
+        return new external_function_parameters([
+            'session_id' => new external_value(PARAM_TEXT, 'Session ID'),
+            'message_id' => new external_value(PARAM_INT, 'ID of the quiz message'),
+        ]);
+    }
+
+    public static function retry_quiz($session_id, $message_id) {
+        global $USER;
+        $params = self::validate_parameters(self::retry_quiz_parameters(), [
+            'session_id' => $session_id, 'message_id' => $message_id,
+        ]);
+
+        $context = \context_system::instance();
+        self::validate_context($context);
+        require_capability('local/ai_system:use_chatbot', $context);
+
+        $service = new \local_ai_system\chatbot\service();
+        $response = $service->retry_quiz($params['session_id'], (int) $params['message_id'], (int) $USER->id);
+
+        if ($error = self::quiz_error($response)) {
+            return $error;
+        }
+        [$request, $quiz] = \local_ai_system\chatbot\service::normalise_messages(
+            [$response['request'] ?? [], $response['quiz'] ?? []]
+        );
+        return ['request' => $request, 'quiz' => $quiz];
+    }
+
+    public static function retry_quiz_returns() {
+        return new external_single_structure([
+            'request'       => self::message_structure(VALUE_OPTIONAL),
+            'quiz'          => self::message_structure(VALUE_OPTIONAL),
             'error'         => new external_value(PARAM_ALPHANUMEXT, 'Error code', VALUE_OPTIONAL),
             'error_message' => new external_value(PARAM_TEXT, 'Error text from the backend', VALUE_OPTIONAL),
         ]);

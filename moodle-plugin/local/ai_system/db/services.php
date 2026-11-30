@@ -115,4 +115,14 @@ $functions = [
         'loginrequired' => true,
         'readonlysession' => true,
     ],
+
+    'local_ai_system_retry_quiz' => [
+        'classname'   => 'local_ai_system\external\chatbot_api',
+        'methodname'  => 'retry_quiz',
+        'description' => 'New quiz with the wrongly answered questions of a quiz',
+        'type'        => 'write',
+        'ajax'        => true,
+        'loginrequired' => true,
+        'readonlysession' => true,
+    ],
 ];

@@ -156,7 +156,7 @@ class service {
             [],
             self::user_or_current($userid)
         );
-        return self::strip_null_image_urls([$message])[0];
+        return self::normalise_messages([$message])[0];
     }
 
     /**
@@ -229,6 +229,18 @@ class service {
                 'topic'    => $topic !== '' ? $topic : null,
                 'language' => $language !== '' ? $language : null,
             ],
+            self::user_or_current($userid)
+        );
+    }
+
+    /**
+     * "Retry mistakes": a new quiz of the wrongly answered questions (no LLM).
+     * Returns {"request", "quiz"} or {"detail": {...}}.
+     */
+    public function retry_quiz(string $session_id, int $message_id, int $userid = 0): array {
+        return $this->client->post(
+            "/sessions/{$session_id}/quiz/{$message_id}/retry",
+            [],
             self::user_or_current($userid)
         );
     }

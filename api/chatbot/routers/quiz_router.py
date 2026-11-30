@@ -12,6 +12,10 @@ Quiz endpoints (see chatbot/quiz/service.py).
         -> {"question_index", "result": {...answered question...}, "quiz": {...}}
         Checked on the server; a question can be answered once.
 
+    POST /sessions/{session_id}/quiz/{message_id}/retry
+        -> {"request": MessageResponse, "quiz": MessageResponse}
+        "Retry mistakes": a new quiz of the wrongly answered questions (no LLM).
+
 The quiz itself comes back with GET /sessions/{id}/messages like every other
 message (content_type "quiz", data in "quiz").
 """
@@ -90,3 +94,25 @@ async def answer_quiz_question(
         return quiz_service.answer(session_id, message_id, request.question_index, request.answer)
     except QuizError as e:
         raise _http_error(e)
+
+
+@router.post("/{session_id}/quiz/{message_id}/retry")
+async def retry_quiz_mistakes(
+    session_id: str,
+    message_id: int,
+    user_id: int = Depends(get_current_user_id),
+    session_service: SessionService = Depends(get_session_service),
+    quiz_service: QuizService = Depends(get_quiz_service),
+    message_service: MessageService = Depends(get_message_service),
+):
+    session = await session_service.get_session(session_id)
+    if session.user_id != user_id:
+        raise HTTPException(status_code=403, detail="Forbidden")
+    try:
+        created = quiz_service.retry_mistakes(session_id, message_id)
+    except QuizError as e:
+        raise _http_error(e)
+    return {
+        "request": message_service._to_response(created["request"], ""),
+        "quiz": message_service._to_response(created["quiz"], ""),
+    }

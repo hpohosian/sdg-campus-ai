@@ -161,6 +161,8 @@ def get_quiz_service(
     llm: BaseLLM = Depends(get_llm),
     retriever: Retriever = Depends(get_retriever),
     auth: AuthContext = Depends(get_auth_context),
+    translation_repo: MessageTranslationRepository = Depends(get_message_translation_repository),
 ):
     generator = QuizGenerator(llm=llm, retriever=retriever, model=get_settings().QUIZ_MODEL or None)
-    return QuizService(message_repo, session_repo, quiz_repo, generator, auth.enrolled_courses)
+    return QuizService(message_repo, session_repo, quiz_repo, generator, auth.enrolled_courses,
+                       translation_repo=translation_repo)

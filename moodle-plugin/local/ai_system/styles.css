@@ -1735,3 +1735,12 @@ body.pagelayout-embedded.ai-chatbot-page .ai-chatbot-layout {
 
 .ai-quiz-creating { display: block; margin-top: 6px; font-size: 14px; color: var(--ai-text-muted); }
 .ai-message--quiz-error .ai-message-content { color: var(--ai-danger-text); }
+
+/* Quiz in the PDF export (quizPrintHtml) */
+.ai-quiz-print-q { margin-top: 14px; }
+.ai-quiz-print-q .ai-quiz-question { margin-bottom: 6px; }
+.ai-quiz-print-q ul { list-style: none; margin: 0; padding: 0 0 0 4px; }
+.ai-quiz-print-q li { padding: 2px 0; font-size: 14px; }
+.ai-quiz-print-q li.is-correct { color: var(--ai-success-text); font-weight: 600; }
+.ai-quiz-print-q li.is-wrong { color: var(--ai-danger-text); }
+.ai-quiz-print-note { margin: 4px 0 0; font-size: 13px; color: var(--ai-text-secondary); }

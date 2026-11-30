@@ -549,6 +549,15 @@ define([
             const clone = source.cloneNode(true);
             clone.classList.add('ai-pdf-export-clone');
             clone.querySelectorAll('.ai-message-actions').forEach(el => el.remove());
+            // Quizzes: all questions with answers instead of the interactive card
+            // (cloneNode does not copy the quiz data, so take it from the originals).
+            const quizCards = source.querySelectorAll('.ai-quiz');
+            clone.querySelectorAll('.ai-quiz').forEach((el, i) => {
+                const view = quizCards[i]?.quizView;
+                if (view) {
+                    el.innerHTML = this.quizPrintHtml(view.quiz);
+                }
+            });
             clone.removeAttribute('id');
 
             wrapper.appendChild(heading);
@@ -2546,7 +2555,11 @@ scale = 2;
             const pending = [];
             messages.forEach(msg => {
                 if (msg.content_type === 'quiz' || msg.content_type === 'quiz_request') {
-                    this.appendQuizMessage(msg);
+                    const quizWrap = this.appendQuizMessage(msg);
+                    if (msg.translation_pending && msg.id) {
+                        quizWrap.classList.add('ai-message--translating');
+                        pending.push({id: msg.id, role: msg.role, wrap: quizWrap, quiz: true});
+                    }
                     return;
                 }
                 const wrap = this.appendMessage(msg.role, msg.content, msg.created_at, msg.image_url, msg.id);
@@ -2588,8 +2601,12 @@ scale = 2;
                     const item = pending[shown];
                     const content = done.get(shown);
                     if (content !== null) {
- this.setMessageContent(item.wrap, item.role, content);
-}
+                        if (item.quiz) {
+                            this.updateQuizData(item.wrap, content);
+                        } else {
+                            this.setMessageContent(item.wrap, item.role, content);
+                        }
+                    }
                     item.wrap.classList.remove('ai-message--translating');
                     shown++;
                 }
@@ -2606,7 +2623,7 @@ scale = 2;
                             methodname: 'local_ai_system_translate_message',
                             args: {session_id: sessionId, message_id: item.id}
                         }])[0];
-                        content = res.content;
+                        content = item.quiz ? (res.quiz_json || null) : res.content;
                     } catch (e) {
                         // Leave the original text; the next open retries (nothing was cached).
                         Log.error('[ChatBot] Translation failed for message', item.id, e);
@@ -2775,6 +2792,13 @@ scale = 2;
             toReview: 'To review',
             allCorrect: 'All answers correct.',
             review: 'Review answers',
+            explain: 'Explain mistakes',
+            retry: 'Retry mistakes',
+            newQuiz: 'New quiz',
+            retryLabel: 'Retry mistakes',
+            retryFailed: 'The new quiz couldn\'t be created. Try again.',
+            yourAnswer: 'your answer',
+            notAnswered: 'not answered',
             broken: 'This quiz can\'t be shown.',
             creating: 'Creating your quiz… this takes about 10–30 seconds.',
             errors: {
@@ -2829,7 +2853,8 @@ scale = 2;
         // The student's side: "Quiz · 5 questions · PtL-Anlagen".
         quizRequestChip(request) {
             const T = this.QUIZ_TEXT;
-            const what = request.topic || (request.scope === 'chat' ? T.thisChat : T.wholeCourse);
+            const what = request.retry_of ? T.retryLabel
+                : (request.topic || (request.scope === 'chat' ? T.thisChat : T.wholeCourse));
             const chip = document.createElement('span');
             chip.className = 'ai-quiz-request';
             chip.innerHTML = '<i class="fa fa-graduation-cap" aria-hidden="true"></i>'
@@ -2878,7 +2903,10 @@ scale = 2;
                 + `<span class="ai-quiz-count">${isSummary ? '' : esc(T.questionOf(view.current + 1, total))}</span>`
                 + `</div><div class="ai-quiz-progress">${steps}</div>`;
 
-            card.innerHTML = head + `<div class="ai-quiz-body">${isSummary ? this.quizSummaryHtml(quiz) : ''}</div>`;
+            const summary = isSummary
+                ? this.quizSummaryHtml(quiz) + `<div class="ai-quiz-error" role="alert">${esc(view.error)}</div>`
+                : '';
+            card.innerHTML = head + `<div class="ai-quiz-body">${summary}</div>`;
             if (!isSummary) {
                 card.querySelector('.ai-quiz-body').appendChild(this.quizQuestionEl(view));
             }
@@ -2973,8 +3001,15 @@ scale = 2;
             } else {
                 html += `<p class="ai-quiz-all-correct">${esc(T.allCorrect)}</p>`;
             }
-            html += `<div class="ai-quiz-actions"><button type="button" class="ai-quiz-btn" data-step="0">`
+            html += `<div class="ai-quiz-actions">`
+                + `<div class="ai-quiz-nav"><button type="button" class="ai-quiz-btn ai-quiz-btn--ghost" data-step="0">`
                 + `${esc(T.review)}</button></div>`;
+            if (wrong.length) {
+                html += `<button type="button" class="ai-quiz-btn" data-action="explain">${esc(T.explain)}</button>`
+                    + `<button type="button" class="ai-quiz-btn" data-action="retry">${esc(T.retry)}</button>`;
+            }
+            html += `<button type="button" class="ai-quiz-btn ai-quiz-btn--primary" data-action="new">${esc(T.newQuiz)}</button>`
+                + `</div>`;
             return html;
         },
 
@@ -3005,6 +3040,14 @@ scale = 2;
             } else if (action === 'result') {
                 view.current = 'summary';
                 this.drawQuiz(card);
+            } else if (action === 'explain') {
+                this.explainQuizMistakes(view.quiz);
+            } else if (action === 'retry') {
+                this.retryQuizMistakes(card);
+            } else if (action === 'new') {
+                // Keep this click from reaching the document handler that closes the popover.
+                e.stopPropagation();
+                this.openQuizSetup?.();
             }
         },
 
@@ -3046,6 +3089,118 @@ scale = 2;
             }
         },
 
+        /**
+         * A translated quiz arrived: same questions, new texts; keep the student's position.
+         *
+         * @param {HTMLElement} wrap The quiz message
+         * @param {string} quizJson The translated quiz
+         */
+        updateQuizData(wrap, quizJson) {
+            const card = wrap.querySelector('.ai-quiz');
+            if (!card || !card.quizView) {
+                return;
+            }
+            try {
+                card.quizView.quiz = JSON.parse(quizJson);
+            } catch (e) {
+                Log.error('[ChatBot] Invalid translated quiz', e);
+                return;
+            }
+            this.drawQuiz(card);
+        },
+
+        /**
+         * "Explain mistakes": a normal chat question about the wrongly answered questions.
+         *
+         * @param {Object} quiz Quiz data (quizView.quiz)
+         */
+        explainQuizMistakes(quiz) {
+            if (this.state.isStreaming) {
+                return;
+            }
+            const wrong = quiz.questions.map((q, i) => ({q, i})).filter(x => x.q.answer && !x.q.is_correct);
+            if (!wrong.length) {
+                return;
+            }
+            const intro = ({
+                de: 'Erkläre mir bitte meine Fehler im Quiz:',
+                ru: 'Объясни, пожалуйста, мои ошибки в квизе:',
+                uk: 'Поясни, будь ласка, мої помилки у квізі:',
+            })[quiz.language] || 'Please explain my mistakes in the quiz:';
+            // The questions are named so the search finds the right material;
+            // the chat history tells the model what was chosen and what is right.
+            const text = intro + '\n' + wrong.map(x => `${x.i + 1}. ${x.q.question}`).join('\n');
+            this.sendMessageStream(text);
+        },
+
+        /**
+         * "Retry mistakes": a new quiz of the wrongly answered questions (made by the backend, no LLM).
+         *
+         * @param {HTMLElement} card The quiz card
+         */
+        async retryQuizMistakes(card) {
+            const view = card.quizView;
+            if (this.state.isStreaming || view.busy) {
+                return;
+            }
+            view.busy = true;
+            try {
+                const res = await Ajax.call([{
+                    methodname: 'local_ai_system_retry_quiz',
+                    args: {session_id: this.state.sessionId, message_id: view.messageId}
+                }])[0];
+                if (res.error) {
+                    throw new Error(res.error + ': ' + (res.error_message || ''));
+                }
+                this.appendQuizMessage(res.request);
+                const quizWrap = this.appendQuizMessage(res.quiz);
+                quizWrap.scrollIntoView({block: 'start', behavior: 'smooth'});
+            } catch (e) {
+                Log.error('[ChatBot] Retry quiz failed', e);
+                view.error = this.QUIZ_TEXT.retryFailed;
+                this.drawQuiz(card);
+            } finally {
+                view.busy = false;
+            }
+        },
+
+        /**
+         * The whole quiz as static HTML for the PDF export: every question,
+         * the right option and the student's answer, the explanation.
+         *
+         * @param {Object} quiz Quiz data (quizView.quiz)
+         * @returns {string} HTML
+         */
+        quizPrintHtml(quiz) {
+            const T = this.QUIZ_TEXT;
+            const esc = (t) => this.escapeHtml(t);
+            const total = quiz.questions.length;
+            const score = quiz.questions.filter(q => q.is_correct).length;
+            const answered = quiz.questions.filter(q => q.answer).length;
+            let html = `<div class="ai-quiz-head"><span class="ai-quiz-title">`
+                + `${esc([T.quiz, quiz.topic].filter(Boolean).join(' · '))}</span>`
+                + `<span class="ai-quiz-count">${answered ? esc(T.scoreOf(score, total) + ' ' + T.scoreLabel) : ''}</span></div>`;
+            quiz.questions.forEach((q, i) => {
+                html += `<div class="ai-quiz-print-q"><p class="ai-quiz-question">${i + 1}. ${esc(q.question)}</p><ul>`;
+                q.options.forEach((o, k) => {
+                    const right = (q.correct || []).includes(k);
+                    const chosen = (q.answer || []).includes(k);
+                    const cls = right ? 'is-correct' : (chosen ? 'is-wrong' : '');
+                    const mark = right ? '✓ ' : (chosen ? '✗ ' : '');
+                    html += `<li class="${cls}">${mark}${'ABCDEF'[k]}) ${esc(o)}`
+                        + `${chosen ? ` <em>(${esc(T.yourAnswer)})</em>` : ''}</li>`;
+                });
+                html += `</ul>`;
+                if (!q.answer) {
+                    html += `<p class="ai-quiz-print-note">${esc(T.notAnswered)}</p>`;
+                } else if (q.explanation) {
+                    html += `<p class="ai-quiz-print-note">${esc(q.explanation)}</p>`;
+                }
+                html += `</div>`;
+            });
+            return html;
+        },
+
         // ---------- Starting a quiz: button + setup popover, or a request in the chat ----------
 
         bindQuizSetup() {
@@ -3081,6 +3236,11 @@ scale = 2;
                 document.getElementById('ai-quiz-topic').focus();
             };
 
+            this.openQuizSetup = () => {
+                if (!this.state.isStreaming) {
+                    open();
+                }
+            };
             btn.addEventListener('click', (e) => {
                 e.stopPropagation();
                 if (this.state.isStreaming) {

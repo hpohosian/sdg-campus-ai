@@ -15,11 +15,13 @@ the explanation of a question after that question was answered, so the
 page source does not give the answers away.
 """
 
+import asyncio
 import json
-import time
+import random
+import re
 
 from chatbot.quiz.generator import QuizGenerationError, QuizGenerator
-from chatbot.quiz.schemas import QUESTION_COUNTS, Quiz, QuizScope, check_answer
+from chatbot.quiz.schemas import QUESTION_COUNTS, Quiz, QuizQuestion, QuizScope, check_answer
 from chatbot.repositories.message_repository import MessageRepository
 from chatbot.repositories.quiz_repository import QuizRepository
 from chatbot.repositories.session_repository import SessionRepository
@@ -53,15 +55,20 @@ def quiz_request_view(message) -> dict:
         "scope": data.get("scope", "course"),
         "count": data.get("count"),
         "topic": data.get("topic"),
+        # Set for "Retry mistakes": id of the quiz the questions come from.
+        "retry_of": data.get("retry_of"),
     }
 
 
-def quiz_view(message, answers: list | None) -> dict:
+def quiz_view(message, answers: list | None, content: str | None = None) -> dict:
     """
     The quiz for the browser. Questions not answered yet come WITHOUT
     the right option, explanation and source.
+
+    content: the quiz JSON to show — a translation of message.content
+    (same questions, options in the same order) or None for the original.
     """
-    quiz = Quiz.from_json(message.content)
+    quiz = Quiz.from_json(content or message.content)
     by_index = {a.question_index: a for a in (answers or [])}
     questions = []
     for i, q in enumerate(quiz.questions):
@@ -89,11 +96,12 @@ def quiz_view(message, answers: list | None) -> dict:
     }
 
 
-def text_for_llm(message) -> str:
+def text_for_llm(message, answers: list | None = None) -> str:
     """
     What the chat model sees of a message in the history. Quiz messages
-    are JSON; the model gets a short readable note instead, so a follow-up
-    question ("explain question 2") still has the context.
+    are JSON; the model gets a short readable note instead, with the
+    student's answers, so "explain my mistakes" / "explain question 2"
+    works in the normal chat.
     """
     content_type = getattr(message, "content_type", "text") or "text"
     if content_type == "quiz_request":
@@ -105,12 +113,95 @@ def text_for_llm(message) -> str:
             quiz = Quiz.from_json(message.content)
         except Exception:
             return "(A quiz was shown here.)"
+        by_index = {a.question_index: a for a in (answers or [])}
         lines = [f"(Quiz with {len(quiz.questions)} questions:)"]
-        for i, q in enumerate(quiz.questions, 1):
+        for i, q in enumerate(quiz.questions):
             right = "; ".join(q.options[c] for c in q.correct)
-            lines.append(f"{i}. {q.question} — right answer: {right}")
+            line = f"{i + 1}. {q.question} — right answer: {right}"
+            answer = by_index.get(i)
+            if answer is not None:
+                chosen = "; ".join(q.options[c] for c in json.loads(answer.answer) if 0 <= c < len(q.options))
+                line += f" — student answered: {chosen} ({'right' if answer.is_correct else 'WRONG'})"
+            if q.explanation:
+                line += f" — explanation: {q.explanation}"
+            if q.source:
+                line += f" — source: {q.source}"
+            lines.append(line)
         return "\n".join(lines)
     return message.content
+
+
+# ─────────────────────────────────────────
+# Translation (chat language switch)
+# ─────────────────────────────────────────
+
+_TRANSLATE_QUIZ_PROMPT = """Translate every string of the JSON array into {language}.
+They are one quiz question, its answer options and its explanation, for students.
+Keep names, technical terms, abbreviations and numbers as they are; keep the meaning exact, so the right option stays right.
+Answer with JSON only: {{"t": [...]}} with exactly {count} strings, in the same order."""
+
+
+async def _translate_question(llm, model, question: QuizQuestion, language_name: str) -> QuizQuestion | None:
+    """One question (question, options, explanation) -> translated copy, or None."""
+    strings = [question.question, *question.options, question.explanation or "-"]
+    messages = [
+        {"role": "system", "content": _TRANSLATE_QUIZ_PROMPT.format(language=language_name, count=len(strings))},
+        {"role": "user", "content": json.dumps(strings, ensure_ascii=False)},
+    ]
+    kwargs = {"response_format": {"type": "json_object"}}
+    if model:
+        kwargs["model"] = model
+    last_error = None
+    for _attempt in range(2):           # one retry: a wrong number of strings happens now and then
+        try:
+            raw = await llm.chat(messages, **kwargs)
+            raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip())
+            out = json.loads(raw)["t"]
+            if not isinstance(out, list) or len(out) != len(strings) or not all(isinstance(x, str) for x in out):
+                raise ValueError(f"got {len(out) if isinstance(out, list) else type(out)} strings, "
+                                 f"expected {len(strings)}")
+            n = len(question.options)
+            translated = question.model_copy(update={
+                "question": out[0] or question.question,
+                "options": [o or question.options[i] for i, o in enumerate(out[1:1 + n])],
+                "explanation": "" if out[-1].strip() == "-" else out[-1],
+            })
+            return QuizQuestion.model_validate(translated.model_dump())  # no empty / duplicate options
+        except Exception as e:
+            last_error = e
+    print(f"[quiz] question translation failed, keeping original: {last_error!r}")
+    return None
+
+
+async def translate_quiz_content(llm, model: str | None, content: str, target_language: str) -> tuple[str, bool]:
+    """
+    The quiz JSON with question, options and explanation translated. One
+    small LLM call per question, all in parallel (one call for the whole
+    quiz failed too often on longer quizzes). Option ORDER is kept, so stored
+    answers (indexes) stay valid.
+
+    Returns (quiz JSON, complete). A question whose translation fails stays
+    in the original language; complete=False tells the caller not to cache
+    the result, so the next load tries again.
+    """
+    quiz = Quiz.from_json(content)
+    if quiz.language == target_language:
+        return content, True
+    try:
+        from translation.translator import _LANGUAGE_NAMES
+    except ImportError:  # pragma: no cover
+        _LANGUAGE_NAMES = {}
+    language_name = _LANGUAGE_NAMES.get(target_language, target_language)
+
+    results = await asyncio.gather(*(
+        _translate_question(llm, model, q, language_name) for q in quiz.questions
+    ))
+    questions = [t or q for t, q in zip(results, quiz.questions)]
+    complete = all(r is not None for r in results)
+    if not any(r is not None for r in results):
+        return content, False
+    translated = quiz.model_copy(update={"questions": questions, "language": target_language})
+    return translated.to_json(), complete
 
 
 # ─────────────────────────────────────────
@@ -125,12 +216,15 @@ class QuizService:
         quiz_repo: QuizRepository,
         generator: QuizGenerator,
         enrolled_courses: dict[int, str],
+        translation_repo=None,
     ):
         self.message_repo = message_repo
         self.session_repo = session_repo
         self.quiz_repo = quiz_repo
         self.generator = generator
         self.enrolled_courses = enrolled_courses
+        # Cached quiz translations (the quiz is shown in the chat language).
+        self.translation_repo = translation_repo
 
     async def create_quiz(
         self,
@@ -218,10 +312,68 @@ class QuizService:
 
         self.quiz_repo.save_answer(message_id, question_index, answer, check_answer(question, answer))
         answers = self.quiz_repo.get_answers([message_id]).get(message_id, [])
-        view = quiz_view(message, answers)
+        view = quiz_view(message, answers, self._shown_content(session_id, message))
         return {"question_index": question_index, "result": view["questions"][question_index], "quiz": view}
 
+    def retry_mistakes(self, session_id: str, message_id: int) -> dict:
+        """
+        "Retry mistakes": a new quiz made of the questions answered wrongly
+        (options shuffled again, no LLM call), appended to the chat like any
+        quiz. Returns {"request": message, "quiz": message}.
+        """
+        message = self.message_repo.get(message_id)
+        if not message or message.session_id != session_id or message.content_type != "quiz":
+            raise QuizError("not_found", "Quiz not found", 404)
+        # From what the student sees: in a translated chat the new quiz is
+        # already in the chat language.
+        quiz = Quiz.from_json(self._shown_content(session_id, message) or message.content)
+        answers = self.quiz_repo.get_answers([message_id]).get(message_id, [])
+        wrong = sorted(a.question_index for a in answers if not a.is_correct)
+        if not wrong:
+            raise QuizError("no_mistakes", "No wrong answers in this quiz")
+
+        questions = [self._reshuffle(quiz.questions[i]) for i in wrong if i < len(quiz.questions)]
+        new_quiz = quiz.model_copy(update={"questions": questions})
+
+        thread = self.message_repo.get_active_thread(session_id)
+        request_message = self.message_repo.create(
+            session_id=session_id,
+            role="user",
+            content=json.dumps({"scope": quiz.scope, "count": len(questions), "topic": quiz.topic,
+                                "retry_of": message_id}, ensure_ascii=False),
+            content_type="quiz_request",
+            parent_id=thread[-1].id if thread else None,
+        )
+        quiz_message = self.message_repo.create(
+            session_id=session_id,
+            role="assistant",
+            content=new_quiz.to_json(),
+            content_type="quiz",
+            parent_id=request_message.id,
+        )
+        self.session_repo.update(session_id)
+        return {"request": request_message, "quiz": quiz_message}
+
     # ─────────────────────────────────────────
+
+    def _shown_content(self, session_id: str, message) -> str | None:
+        """The cached translation the student sees, if the chat is translated."""
+        if self.translation_repo is None:
+            return None
+        session = self.session_repo.get(session_id)
+        if not session or not session.language:
+            return None
+        cached = self.translation_repo.get(message.id, session.language)
+        return cached.content if cached else None
+
+    @staticmethod
+    def _reshuffle(question: QuizQuestion) -> QuizQuestion:
+        order = list(range(len(question.options)))
+        random.shuffle(order)
+        return question.model_copy(update={
+            "options": [question.options[i] for i in order],
+            "correct": sorted(order.index(c) for c in question.correct),
+        })
 
     @staticmethod
     def _chat_text(thread) -> str:
