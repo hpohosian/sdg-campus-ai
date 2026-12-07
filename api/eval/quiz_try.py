@@ -34,7 +34,7 @@ async def main() -> None:
     p.add_argument("--chat", default=None, help="chat text -> scope 'chat'")
     p.add_argument("--out", default="", help="save the quiz JSON to this file")
     p.add_argument("--types", nargs="*", default=None,
-                   help="single_choice multiple_choice (default: Mixed)")
+                   help="single_choice multiple_choice true_false (default: Mixed)")
     args = p.parse_args()
 
     load_env_file()

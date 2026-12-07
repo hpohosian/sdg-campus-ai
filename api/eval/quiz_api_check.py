@@ -36,7 +36,7 @@ def main() -> None:
     p.add_argument("--topic", default=None)
     p.add_argument("--lang", default=None)
     p.add_argument("--types", nargs="*", default=None,
-                   help="single_choice multiple_choice (default: Mixed)")
+                   help="single_choice multiple_choice true_false (default: Mixed)")
     args = p.parse_args()
 
     load_env_file()
@@ -84,7 +84,8 @@ def main() -> None:
         quiz = quiz_msg["quiz"]
         kinds = [q["type"] for q in quiz["questions"]]
         print(f"1. quiz created in {time.perf_counter() - t:.1f}s: {len(quiz['questions'])} questions "
-              f"({kinds.count('single_choice')} single, {kinds.count('multiple_choice')} multiple), "
+              f"({kinds.count('single_choice')} single, {kinds.count('multiple_choice')} multiple, "
+              f"{kinds.count('true_false')} true/false), "
               f"language {quiz['language']}, chat title {created['title']!r}")
 
         leaked = [i for i, q in enumerate(quiz["questions"]) if "correct" in q or "explanation" in q]

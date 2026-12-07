@@ -51,6 +51,7 @@ from eval.run_eval import RESULTS_DIR, load_env_file, with_retry
 JUDGE_PROMPT = """You check a multiple-choice quiz question that was written from a piece of course material.
 
 You get the MATERIAL and the QUESTION with its options (A, B, ...). Any number of options may be right. You are NOT told which option is meant to be right.
+If the question is a statement with the options true / false (e.g. "Richtig" / "Falsch"), pick the option that matches the material: "false" also when the statement changes a detail of the material (another number, actor, place).
 
 1. Decide from the MATERIAL alone which option(s) are correct. Use only the material, no outside knowledge.
 2. Decide whether the question is about the subject matter (concepts, facts, reasons) — "false" if it is about the organisation of a course (hours, dates, who teaches, how results are handed in), file names, page numbers or the document itself.
@@ -87,7 +88,7 @@ async def main() -> None:
     p.add_argument("--concurrency", type=int, default=3)
     p.add_argument("--label", default="")
     p.add_argument("--types", nargs="*", default=None,
-                   help="single_choice multiple_choice (default: Mixed)")
+                   help="single_choice multiple_choice true_false (default: Mixed)")
     args = p.parse_args()
 
     load_env_file()
@@ -221,6 +222,7 @@ async def main() -> None:
     key_ok = sum(1 for r in questions if r["judge_correct"] == r["marked"])
     singles = [r for r in questions if r["type"] == "single_choice"]
     multiples = [r for r in questions if r["type"] == "multiple_choice"]
+    true_false = [r for r in questions if r["type"] == "true_false"]
     wrong_key = sum(1 for r in questions if any(p.startswith("WRONG KEY") for p in r["problems"]))
     ambiguous = sum(1 for r in questions if any(p.startswith("ambiguous") for p in r["problems"]))
     unsupported = sum(1 for r in questions if "no option follows from the material" in r["problems"])
@@ -232,22 +234,28 @@ async def main() -> None:
     print(f"QUIZ EVAL {args.label or ''}  courses={course_ids}  lang={args.lang}  "
           f"model={settings.QUIZ_MODEL or settings.MISTRAL_MODEL}  judge={judge_model}")
     print("=" * 72)
-    print(f"Questions      : {len(questions)} ({len(singles)} single, {len(multiples)} multiple)   "
+    print(f"Questions      : {len(questions)} ({len(singles)} single, {len(multiples)} multiple, "
+          f"{len(true_false)} true/false)   "
           f"(quizzes failed: {len(failed)})")
     print(f"Key correct    : {key_ok}/{len(questions)} ({100 * key_ok / total:.0f}%)  "
           f"| wrong key {wrong_key} | ambiguous {ambiguous} | not in material {unsupported}")
-    for name, group in (("single choice", singles), ("multiple choice", multiples)):
+    for name, group in (("single choice", singles), ("multiple choice", multiples), ("true/false", true_false)):
         if group:
             good = sum(1 for r in group if r["judge_correct"] == r["marked"])
             print(f"  {name:<15}: {good}/{len(group)} key correct")
     print(f"About subject  : {len(questions) - off_subject}/{len(questions)}")
-    for name, group, chance in (("single choice", singles, "~25%"), ("multiple choice", multiples, "~5%")):
+    for name, group, chance in (("single choice", singles, "~25%"), ("multiple choice", multiples, "~5%"),
+                                ("true/false", true_false, "~50%")):
         if group:
             n_guess = sum(1 for r in group if r["guessable"])
             print(f"Guessable      : {name}: {n_guess}/{len(group)} ({100 * n_guess / len(group):.0f}%, "
                   f"chance {chance}) right WITHOUT the material")
     print(f"Right=longest  : {longest}/{len(singles)} single-choice questions "
           f"({100 * longest / (len(singles) or 1):.0f}%, chance ~25%)")
+    if true_false:
+        # The generator is asked for about half true, half false statements.
+        n_true = sum(1 for r in true_false if r["marked"] == ["A"])
+        print(f"True/false     : {n_true} true, {len(true_false) - n_true} false statements")
     if times:
         print(f"Time per quiz  : median {times[len(times) // 2]:.0f}s, max {times[-1]:.0f}s")
 
@@ -275,7 +283,7 @@ async def main() -> None:
     (out / "results.json").write_text(json.dumps({
         "config": {**vars(args), "model": settings.QUIZ_MODEL or settings.MISTRAL_MODEL, "judge": judge_model},
         "summary": {"questions": len(questions), "single_choice": len(singles),
-                    "multiple_choice": len(multiples), "key_correct": key_ok, "wrong_key": wrong_key,
+                    "multiple_choice": len(multiples), "true_false": len(true_false), "key_correct": key_ok, "wrong_key": wrong_key,
                     "ambiguous": ambiguous, "not_in_material": unsupported, "off_subject": off_subject,
                     "correct_is_longest": longest, "failed_quizzes": len(failed),
                     "guessable": sum(1 for r in questions if r["guessable"])},

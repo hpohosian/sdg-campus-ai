@@ -26,7 +26,9 @@ LLM output, so a broken or incomplete quiz never reaches the student.
 
 "correct" is a list: single choice has exactly one index, multiple choice
 ("type": "multiple_choice", 5 options, 2-3 right, "select all that apply")
-several. Later types (gap text, free text) add their own fields; "type"
+several. True/false ("type": "true_false") is a statement in "question"
+with the options ["Richtig", "Falsch"] (in the quiz language), correct [0]
+or [1]. Later types (gap text, free text) add their own fields; "type"
 tells the frontend how to draw a question. Quizzes stored before multiple
 choice existed have no other type and stay valid.
 """
@@ -46,8 +48,22 @@ QuizScope = Literal["chat", "course"]
 
 # Question types the generator can write. The student picks some of them
 # when creating a quiz, or none = "Mixed" (all of them, mixed).
-QuestionType = Literal["single_choice", "multiple_choice"]
-QUESTION_TYPES: tuple[str, ...] = ("single_choice", "multiple_choice")
+QuestionType = Literal["single_choice", "multiple_choice", "true_false"]
+QUESTION_TYPES: tuple[str, ...] = ("single_choice", "multiple_choice", "true_false")
+
+# True/false: the statement is "question", the two options are always
+# "true" and "false" in the quiz language (index 0 = true, 1 = false), so
+# the answer is checked like single choice. Never shuffled.
+TRUE_FALSE_OPTIONS = {
+    "de": ("Richtig", "Falsch"),
+    "en": ("True", "False"),
+    "ru": ("Верно", "Неверно"),
+    "uk": ("Правильно", "Неправильно"),
+}
+
+
+def true_false_options(language: str) -> list[str]:
+    return list(TRUE_FALSE_OPTIONS.get(language, TRUE_FALSE_OPTIONS["en"]))
 
 # Multiple choice: how many options, and how many of them may be right.
 # At least 2 right (else it is single choice), never all (else no thinking needed).
@@ -96,8 +112,10 @@ class QuizQuestion(BaseModel):
             raise ValueError("duplicate index in 'correct'")
         if any(i < 0 or i >= len(self.options) for i in self.correct):
             raise ValueError("'correct' points to an option that does not exist")
-        if self.type == "single_choice" and len(self.correct) != 1:
-            raise ValueError("single_choice needs exactly one correct option")
+        if self.type in ("single_choice", "true_false") and len(self.correct) != 1:
+            raise ValueError(f"{self.type} needs exactly one correct option")
+        if self.type == "true_false" and len(self.options) != 2:
+            raise ValueError("true_false needs exactly 2 options (true, false)")
         if self.type == "multiple_choice":
             if len(self.options) not in MULTIPLE_OPTIONS:
                 raise ValueError(f"multiple_choice needs {' or '.join(map(str, MULTIPLE_OPTIONS))} options")

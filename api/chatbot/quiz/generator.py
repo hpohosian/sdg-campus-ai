@@ -33,7 +33,14 @@ import time
 
 from pydantic import ValidationError
 
-from chatbot.quiz.schemas import QUESTION_TYPES, Quiz, QuizQuestion, QuizScope, normalise_types
+from chatbot.quiz.schemas import (
+    QUESTION_TYPES,
+    Quiz,
+    QuizQuestion,
+    QuizScope,
+    normalise_types,
+    true_false_options,
+)
 from rag.retriever import Retriever
 
 try:
@@ -50,7 +57,9 @@ MAX_BLOCKS_PER_CALL = 16
 BLOCK_MAX_CHARS = 1800        # longer chunks are shortened ...
 TABLE_MAX_CHARS = 4000        # ... tables a bit less (they are dense)
 MIN_BLOCK_CHARS = 200         # too short to ask something sensible about
-MIXED_MULTIPLE_SHARE = 0.4    # "Mixed": share of multiple choice (5 -> 2, 10 -> 4)
+# Several types chosen ("Mixed" = all): questions are split by these weights.
+# All three types: 5 -> 2 single, 2 multiple, 1 true/false; 10 -> 5, 3, 2.
+TYPE_WEIGHTS = {"single_choice": 1.0, "multiple_choice": 0.75, "true_false": 0.5}
 
 # "laut Block 2", "(Block 3)", "according to block 1", "в блоке 2", "согласно блоку 4" ...
 # The model sometimes cites our internal block numbers; the student has no
@@ -80,6 +89,7 @@ RULES
 - The student never sees the blocks: never mention "block", its number or "the text above" in a question, option or explanation. Write questions as if about the subject itself (not "According to block 2, what ..." but "What ...").
 - Ask about the subject matter: facts, concepts, relationships, reasons, numbers that matter. Never about file names, page numbers, authors of a document, its layout, or the organisation of the course itself: who coaches it, how many hours or months it takes, dates, which meetings are online or in person, what has to be handed in (portfolio, presentation).
 - Wrong options must sound plausible to someone who did not study the material, but be clearly wrong according to the block. Make them wrong in a way only the material tells: a wrong number, a wrong actor or place, a property that belongs to another concept from the material, cause and effect swapped.
+- Wrong options stay on the topic of the question and use terms from the material, ideally from the same block: what the material says about a DIFFERENT concept, method, actor or case, or a real statement of the block with one key detail changed. Never an off-topic or absurd option (e.g. "planning household budgets" in a question about simulation games): someone with general knowledge who did not read the material must not be able to rule it out.
 - Never build a wrong option by negating or reversing a right one ("X is important" -> "X plays a minor role", "with Y" -> "without Y", "connects A and B" -> "separates A and B"). Such pairs give the answer away: the student only has to spot the opposite.
 - The right option(s) must NOT be recognisable by their form. All options have the same kind, structure and length; a right one is not the longest or the most detailed one. Do not make wrong options obviously wrong with words like "only", "exclusively", "always", "never", "completely", "without" (or their equivalents in {language}, e.g. "nur", "ausschließlich", "ohne") unless the right options use such words too. Every option is a positive statement of the same kind.
 - No "all of the above" / "none of the above", no trick questions, no negative questions ("Which is NOT ...").
@@ -98,6 +108,14 @@ TYPE_RULES = {
         '- "single_choice": exactly 4 options, exactly ONE of them is correct. '
         '"correct": a list with its index, e.g. [2].'
     ),
+    "true_false": (
+        '- "true_false": "question" is ONE statement about the subject (a sentence, not a question; not '
+        '"Is it true that ..."). "answer": true or false; no "options", no "correct". A false statement is a real '
+        "statement of the block with ONE key detail changed (a number, actor, place, concept, cause) - never made "
+        'false just by adding "not", "never", "only", "always" (or "nicht", "nie", "nur", "immer"). Make about half '
+        'of the true_false statements true and half false. "explanation": what is actually right, also when the '
+        "statement is true."
+    ),
     "multiple_choice": (
         '- "multiple_choice": exactly 5 options, 2 or 3 of them are correct (vary it between questions). '
         "Every correct option must be fully true according to the block on its own; every other option clearly "
@@ -108,6 +126,7 @@ TYPE_RULES = {
 }
 
 TYPE_EXAMPLES = {
+    "true_false": '{"type": "true_false", "question": "...", "answer": false, "explanation": "...", "block": 3}',
     "single_choice": ('{"type": "single_choice", "question": "...", "options": ["...", "...", "...", "..."], '
                       '"correct": [0], "explanation": "...", "block": 1}'),
     "multiple_choice": ('{"type": "multiple_choice", "question": "...", "options": ["...", "...", "...", "...", "..."], '
@@ -118,13 +137,23 @@ TYPE_EXAMPLES = {
 def plan_types(count: int, types: list[str]) -> list[str]:
     """
     Type of every question, in random order. One type -> all questions of
-    it; several -> multiple choice gets MIXED_MULTIPLE_SHARE, the rest is
-    single choice (later types will get their own shares here).
+    it; several -> split by TYPE_WEIGHTS (largest remainder), every chosen
+    type at least once when there are enough questions.
     """
     if len(types) == 1:
         return [types[0]] * count
-    n_multiple = round(count * MIXED_MULTIPLE_SHARE) if "multiple_choice" in types else 0
-    plan = ["multiple_choice"] * n_multiple + ["single_choice"] * (count - n_multiple)
+    total = sum(TYPE_WEIGHTS[t] for t in types)
+    exact = {t: count * TYPE_WEIGHTS[t] / total for t in types}
+    counts = {t: int(exact[t]) for t in types}
+    for t in sorted(types, key=lambda t: exact[t] - counts[t], reverse=True)[:count - sum(counts.values())]:
+        counts[t] += 1
+    if count >= len(types):
+        for t in types:
+            if counts[t] == 0:
+                biggest = max(counts, key=counts.get)
+                counts[biggest] -= 1
+                counts[t] = 1
+    plan = [t for t in types for _ in range(counts[t])]
     random.shuffle(plan)
     return plan
 
@@ -349,9 +378,10 @@ class QuizGenerator:
         if self.model:
             kwargs["model"] = self.model
         raw = await self.llm.chat(messages, **kwargs)
-        return self._parse(raw, chunks, allowed)
+        return self._parse(raw, chunks, allowed, language)
 
-    def _parse(self, raw: str, chunks: list[dict], allowed: list[str] | None = None) -> list[QuizQuestion]:
+    def _parse(self, raw: str, chunks: list[dict], allowed: list[str] | None = None,
+               language: str = "de") -> list[QuizQuestion]:
         """LLM JSON -> valid questions. Broken questions are skipped, not fatal."""
         text = re.sub(r"^```(?:json)?\s*|\s*```$", "", (raw or "").strip())
         try:
@@ -375,9 +405,18 @@ class QuizGenerator:
             try:
                 block = int(item.get("block", 0))
                 chunk = chunks[block - 1] if 1 <= block <= len(chunks) else None
+                qtype = item.get("type")
+                if qtype == "true_false":
+                    # {"answer": true/false} -> options [true, false] in the quiz language.
+                    answer = item.get("answer")
+                    if isinstance(answer, str):
+                        answer = {"true": True, "false": False}.get(answer.strip().lower())
+                    if not isinstance(answer, bool):
+                        raise ValueError(f"true_false without answer true/false: {answer!r}")
+                    item = {**item, "options": true_false_options(language), "correct": [0 if answer else 1]}
                 correct = item.get("correct")
                 correct = sorted({int(c) for c in correct}) if isinstance(correct, list) else [int(correct)]
-                qtype = item.get("type") or ("multiple_choice" if len(correct) > 1 else "single_choice")
+                qtype = qtype or ("multiple_choice" if len(correct) > 1 else "single_choice")
                 if qtype == "multiple_choice" and len(correct) == 1 and "single_choice" in allowed:
                     # Only one right option: that is a single-choice question.
                     qtype = "single_choice"
@@ -407,6 +446,8 @@ class QuizGenerator:
     @staticmethod
     def _shuffle(question: QuizQuestion) -> QuizQuestion:
         """Random option order: LLMs put the right answer first far too often."""
+        if question.type == "true_false":
+            return question   # always "true" first, "false" second
         order = list(range(len(question.options)))
         random.shuffle(order)
         return question.model_copy(update={

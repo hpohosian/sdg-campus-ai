@@ -129,6 +129,8 @@ def text_for_llm(message, answers: list | None = None) -> str:
             right = "; ".join(q.options[c] for c in q.correct)
             if q.type == "multiple_choice":
                 line = f"{i + 1}. (multiple choice) {q.question} — right answers: {right}"
+            elif q.type == "true_false":
+                line = f"{i + 1}. (true or false?) {q.question} — right answer: {right}"
             else:
                 line = f"{i + 1}. {q.question} — right answer: {right}"
             answer = by_index.get(i)
@@ -390,6 +392,8 @@ class QuizService:
 
     @staticmethod
     def _reshuffle(question: QuizQuestion) -> QuizQuestion:
+        if question.type == "true_false":
+            return question   # always "true" first, "false" second
         order = list(range(len(question.options)))
         random.shuffle(order)
         return question.model_copy(update={

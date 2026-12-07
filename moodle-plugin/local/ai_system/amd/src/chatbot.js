@@ -2787,9 +2787,10 @@ scale = 2;
             wrong: 'Not quite.',
             chooseFirst: 'Choose an answer first',
             selectAll: 'Select all that apply',
+            trueOrFalse: 'True or false?',
             foundOf: (k, n) => `You found ${k} of ${n} right options.`,
             missed: 'right, not chosen',
-            typeNames: {single_choice: 'single choice', multiple_choice: 'multiple choice'},
+            typeNames: {single_choice: 'single choice', multiple_choice: 'multiple choice', true_false: 'true/false'},
             checkFailed: 'Your answer couldn\'t be checked. Try again.',
             scoreOf: (k, n) => `${k} of ${n}`,
             scoreLabel: 'correct',
@@ -2925,6 +2926,7 @@ scale = 2;
             const q = view.quiz.questions[view.current];
             const answered = Array.isArray(q.answer);
             const multiple = q.type === 'multiple_choice';
+            const trueFalse = q.type === 'true_false';
             const selected = view.selected || [];
             const el = document.createElement('div');
 
@@ -2946,7 +2948,13 @@ scale = 2;
                     cls = ' is-selected';
                 }
                 const checked = answered ? q.answer.includes(i) : selected.includes(i);
-                const key = multiple ? `<i class="fa fa-check" aria-hidden="true"></i>` : 'ABCDEF'[i];
+                // Checkbox for multiple choice, check / cross for true/false, letters otherwise.
+                let key = 'ABCDEF'[i];
+                if (multiple || (trueFalse && i === 0)) {
+                    key = '<i class="fa fa-check" aria-hidden="true"></i>';
+                } else if (trueFalse) {
+                    key = '<i class="fa fa-times" aria-hidden="true"></i>';
+                }
                 return `<button type="button" class="ai-quiz-option${cls}" data-option="${i}"`
                     + ` role="${multiple ? 'checkbox' : 'radio'}" aria-checked="${checked}"${answered ? ' disabled' : ''}>`
                     + `<span class="ai-quiz-key">${key}</span>`
@@ -2981,7 +2989,9 @@ scale = 2;
 
             el.innerHTML = `<p class="ai-quiz-question">${esc(q.question)}</p>`
                 + (multiple ? `<p class="ai-quiz-hint">${esc(T.selectAll)}</p>` : '')
-                + `<div class="ai-quiz-options" role="${multiple ? 'group' : 'radiogroup'}">${options}</div>`
+                + (trueFalse ? `<p class="ai-quiz-hint">${esc(T.trueOrFalse)}</p>` : '')
+                + `<div class="ai-quiz-options${trueFalse ? ' ai-quiz-options--tf' : ''}"`
+                + ` role="${multiple ? 'group' : 'radiogroup'}">${options}</div>`
                 + `<div class="ai-quiz-error" role="alert">${esc(view.error)}</div>`
                 + `<div class="ai-quiz-feedback"></div>`
                 + `<div class="ai-quiz-actions"><div class="ai-quiz-nav">${nav}</div>${action}</div>`;
@@ -3209,7 +3219,8 @@ scale = 2;
                 + `${esc([T.quiz, quiz.topic].filter(Boolean).join(' · '))}</span>`
                 + `<span class="ai-quiz-count">${answered ? esc(T.scoreOf(score, total) + ' ' + T.scoreLabel) : ''}</span></div>`;
             quiz.questions.forEach((q, i) => {
-                const hint = q.type === 'multiple_choice' ? ` <em>(${esc(T.selectAll)})</em>` : '';
+                const hint = q.type === 'multiple_choice' ? ` <em>(${esc(T.selectAll)})</em>`
+                    : q.type === 'true_false' ? ` <em>(${esc(T.trueOrFalse)})</em>` : '';
                 html += `<div class="ai-quiz-print-q"><p class="ai-quiz-question">${i + 1}. ${esc(q.question)}${hint}</p><ul>`;
                 q.options.forEach((o, k) => {
                     const right = (q.correct || []).includes(k);
@@ -3363,12 +3374,15 @@ scale = 2;
                 + '(?:(multiple[\\s-]?choice|mehrfach(?:auswahl|antwort)\\p{L}*|мульти[\\s-]?чо[йи]с\\p{L}*'
                 + '|(?:нескольк|кільк)\\p{L}*\\s+(?:правильн\\p{L}*\\s+)?(?:ответ|вариант|відповід|варіант)\\p{L}*)'
                 + '|(single[\\s-]?choice|einfachauswahl\\p{L}*|сингл[\\s-]?чо[йи]с\\p{L}*'
-                + '|(?:одн\\p{L}*)\\s+правильн\\p{L}*\\s+(?:ответ|вариант|відповід|варіант)\\p{L}*))'
+                + '|(?:одн\\p{L}*)\\s+правильн\\p{L}*\\s+(?:ответ|вариант|відповід|варіант)\\p{L}*)'
+                // "true/false", "richtig oder falsch", "wahr/falsch", "верно или неверно", "правда или ложь", "так чи ні"
+                + '|((?:true|richtig|wahr|верно|правда|так|правильно)\\s*(?:/|-|\\s(?:or|oder|или|чи|або)\\s)\\s*'
+                + '(?:false|falsch|неверно|ложь|неправда|ні|неправильно)))'
                 + '(?:[\\s-]+(?:fragen|questions?|вопрос\\p{L}*|питан\\p{L}*))?-?',
                 'iu'
             ).exec(t);
             if (tp) {
-                types = [tp[1] ? 'multiple_choice' : 'single_choice'];
+                types = [tp[1] ? 'multiple_choice' : tp[2] ? 'single_choice' : 'true_false'];
                 // Removed before the intent check: "Mach mir ein Multiple-Choice-Quiz" -> "Mach mir ein Quiz".
                 t = t.replace(tp[0], ' ').replace(/\s+/g, ' ').trim();
             }

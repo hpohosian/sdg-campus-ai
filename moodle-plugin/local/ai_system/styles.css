@@ -1643,6 +1643,9 @@ body.pagelayout-embedded.ai-chatbot-page .ai-chatbot-layout {
 .ai-quiz-option[role="checkbox"].is-wrong .ai-quiz-key { color: #fff; }
 .ai-quiz-option.is-missed { border-color: var(--ai-success-text); border-style: dashed; }
 .ai-quiz-option.is-missed .ai-quiz-key { border-color: var(--ai-success-text); border-style: dashed; }
+.ai-quiz-options--tf { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.ai-quiz-options--tf .ai-quiz-option { justify-content: center; }
+.ai-quiz-options--tf .ai-quiz-option-text { flex: 0 1 auto; }
 .ai-quiz-option-note { display: block; font-size: 12px; color: var(--ai-success-text); margin-top: 2px; }
 
 .ai-quiz-error { font-size: 13px; color: var(--ai-danger-text); min-height: 0; }
