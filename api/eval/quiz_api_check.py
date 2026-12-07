@@ -35,6 +35,8 @@ def main() -> None:
     p.add_argument("--count", type=int, default=3)
     p.add_argument("--topic", default=None)
     p.add_argument("--lang", default=None)
+    p.add_argument("--types", nargs="*", default=None,
+                   help="single_choice multiple_choice (default: Mixed)")
     args = p.parse_args()
 
     load_env_file()
@@ -73,13 +75,16 @@ def main() -> None:
         t = time.perf_counter()
         r = call("POST", f"/sessions/{session_id}/quiz", {
             "scope": "course", "count": args.count, "topic": args.topic, "language": args.lang,
+            "types": args.types,
         })
         if r.status_code != 200:
             return
         created = r.json()
         quiz_msg = created["quiz"]
         quiz = quiz_msg["quiz"]
-        print(f"1. quiz created in {time.perf_counter() - t:.1f}s: {len(quiz['questions'])} questions, "
+        kinds = [q["type"] for q in quiz["questions"]]
+        print(f"1. quiz created in {time.perf_counter() - t:.1f}s: {len(quiz['questions'])} questions "
+              f"({kinds.count('single_choice')} single, {kinds.count('multiple_choice')} multiple), "
               f"language {quiz['language']}, chat title {created['title']!r}")
 
         leaked = [i for i, q in enumerate(quiz["questions"]) if "correct" in q or "explanation" in q]
@@ -87,25 +92,30 @@ def main() -> None:
         ok &= not leaked
 
         for i, q in enumerate(quiz["questions"]):
+            chosen = [0, 1] if q["type"] == "multiple_choice" else [0]
             r = call("POST", f"/sessions/{session_id}/quiz/{quiz_msg['id']}/answer",
-                     {"question_index": i, "answer": [0]})
+                     {"question_index": i, "answer": chosen})
             res = r.json()["result"]
             right = "; ".join(q["options"][c] for c in res["correct"])
-            print(f"   Q{i + 1}: {q['question']}\n       chose A -> {'right' if res['is_correct'] else 'wrong'}"
+            ok &= res["is_correct"] == (sorted(chosen) == sorted(res["correct"]))
+            print(f"   Q{i + 1} [{q['type']}]: {q['question']}\n"
+                  f"       chose {'+'.join('ABCDE'[c] for c in chosen)} -> {'right' if res['is_correct'] else 'wrong'}"
                   f" (right: {right})\n       source: {res['source']}")
         final = r.json()["quiz"]
         print(f"3. all answered: finished={final['finished']}, score {final['score']}/{len(final['questions'])}")
         ok &= final["finished"]
 
+        first = [0, 1] if quiz["questions"][0]["type"] == "multiple_choice" else [0]
         again = call("POST", f"/sessions/{session_id}/quiz/{quiz_msg['id']}/answer",
-                     {"question_index": 0, "answer": [1]}).json()["result"]["answer"]
-        print(f"4. second answer to Q1 ignored: {'yes' if again == [0] else 'NO'}")
-        ok &= again == [0]
+                     {"question_index": 0, "answer": [2]}).json()["result"]["answer"]
+        print(f"4. second answer to Q1 ignored: {'yes' if again == first else 'NO'}")
+        ok &= again == first
 
         messages = call("GET", f"/sessions/{session_id}/messages?cached_only=true").json()
         types = [m["content_type"] for m in messages]
         restored = messages[-1]["quiz"]["answered"] if messages else 0
-        print(f"5. chat read back: {types}, answers restored: {restored}")
+        print(f"5. chat read back: {types}, answers restored: {restored}, "
+              f"types in request: {messages[0]['quiz'].get('types') if messages else None}")
         ok &= types == ["quiz_request", "quiz"] and restored == len(final["questions"])
     finally:
         call("DELETE", f"/sessions/{session_id}")

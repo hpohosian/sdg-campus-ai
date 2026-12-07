@@ -18,12 +18,20 @@ every question:
       form; with 4 options ~25 % is chance, much more is a problem);
     - mentions of internal block numbers, duplicate questions, missing source.
 
+  Guessable (LLM WITHOUT the material): it answers only from the wording
+  of the options and general knowledge. If it still gets the right set,
+  the question may give its answer away (wrong options that are obvious
+  opposites of right ones, "only"/"without" in wrong options, ...).
+  Chance: 25 % for single choice, ~5 % for multiple choice. Some questions
+  are simply common knowledge, so this is an indicator, not a verdict.
+
 Run from the api/ folder:
 
     python -m eval.quiz_eval                      # all courses, 1 quiz x 5 questions, German
     python -m eval.quiz_eval 8 12 --quizzes 2     # courses 8 and 12, 2 quizzes each
     python -m eval.quiz_eval --lang ru --count 10
     python -m eval.quiz_eval --topic "Zukunftswerkstatt" 8
+    python -m eval.quiz_eval --types multiple_choice     # only multiple choice (default: Mixed)
 
 Results: eval/results/quiz_<timestamp>/results.json (every question with
 its block, the judge's answer and the problems found).
@@ -42,7 +50,7 @@ from eval.run_eval import RESULTS_DIR, load_env_file, with_retry
 
 JUDGE_PROMPT = """You check a multiple-choice quiz question that was written from a piece of course material.
 
-You get the MATERIAL and the QUESTION with options A-D. You are NOT told which option is meant to be right.
+You get the MATERIAL and the QUESTION with its options (A, B, ...). Any number of options may be right. You are NOT told which option is meant to be right.
 
 1. Decide from the MATERIAL alone which option(s) are correct. Use only the material, no outside knowledge.
 2. Decide whether the question is about the subject matter (concepts, facts, reasons) — "false" if it is about the organisation of a course (hours, dates, who teaches, how results are handed in), file names, page numbers or the document itself.
@@ -52,7 +60,13 @@ Answer with JSON only:
 
 "correct": the letter(s) the material supports. Several letters if several options are right according to the material. [] if no option follows from the material."""
 
-LETTERS = "ABCD"
+GUESS_PROMPT = """You get a quiz question about a university course, WITHOUT the course material.
+
+Pick the option(s) you think are meant to be right, using only the wording of the options and general knowledge. Any number of options may be right. Always pick at least one.
+
+Answer with JSON only: {"correct": ["B"]}"""
+
+LETTERS = "ABCDE"
 _BLOCK_WORD = re.compile(r"\b(?:block|блок[а-яё]*)\s*\d+", re.IGNORECASE)
 
 
@@ -72,6 +86,8 @@ async def main() -> None:
     p.add_argument("--judge-model", default=None, help="default: MISTRAL_MODEL")
     p.add_argument("--concurrency", type=int, default=3)
     p.add_argument("--label", default="")
+    p.add_argument("--types", nargs="*", default=None,
+                   help="single_choice multiple_choice (default: Mixed)")
     args = p.parse_args()
 
     load_env_file()
@@ -116,6 +132,25 @@ async def main() -> None:
             return {"error": f"unparseable judge output: {raw[:150]!r}"}
         return data
 
+    async def guess(question) -> list[str]:
+        """The answer of an LLM that does NOT see the material."""
+        options = "\n".join(f"{LETTERS[i]}) {o}" for i, o in enumerate(question.options))
+        messages = [
+            {"role": "system", "content": GUESS_PROMPT},
+            {"role": "user", "content": f"QUESTION:\n{question.question}\n{options}"},
+        ]
+        async with semaphore:
+            raw = await with_retry(
+                lambda: llm.chat(messages, model=judge_model, temperature=0,
+                                 response_format={"type": "json_object"}),
+                "guess",
+            )
+        try:
+            data = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip()))
+            return sorted({str(x).strip().upper()[:1] for x in data.get("correct", []) if str(x).strip()})
+        except (json.JSONDecodeError, AttributeError):
+            return []
+
     results = []
     t_start = time.perf_counter()
     for course_id in course_ids:
@@ -124,6 +159,7 @@ async def main() -> None:
             try:
                 quiz = await generator.generate(
                     course_ids=[course_id], count=args.count, language=args.lang, topic=args.topic,
+                    types=args.types,
                 )
             except Exception as e:
                 print(f"course {course_id} quiz {n + 1}: GENERATION FAILED: {e!r}")
@@ -134,23 +170,26 @@ async def main() -> None:
             verdicts = await asyncio.gather(*(
                 judge(q, generator.question_blocks.get(q.question, "")) for q in quiz.questions
             ))
+            guesses = await asyncio.gather(*(guess(q) for q in quiz.questions))
             seen = set()
-            for i, (q, v) in enumerate(zip(quiz.questions, verdicts), 1):
-                marked = LETTERS[q.correct[0]]
+            for i, (q, v, g) in enumerate(zip(quiz.questions, verdicts, guesses), 1):
+                marked = [LETTERS[c] for c in q.correct]
                 judged = sorted({str(x).strip().upper()[:1] for x in v.get("correct", []) if str(x).strip()})
                 problems = []
                 if v.get("error"):
                     problems.append(v["error"])
                 elif not judged:
                     problems.append("no option follows from the material")
-                elif len(judged) > 1:
+                elif q.type == "single_choice" and len(judged) > 1:
                     problems.append(f"ambiguous: material supports {', '.join(judged)}")
-                elif judged != [marked]:
-                    problems.append(f"WRONG KEY: marked {marked}, material supports {judged[0]}")
+                elif judged != marked:
+                    problems.append(f"WRONG KEY: marked {'+'.join(marked)}, material supports {'+'.join(judged)}")
                 if v.get("about_subject") is False:
                     problems.append("not about the subject")
                 lengths = [len(o) for o in q.options]
-                longest = lengths[q.correct[0]] == max(lengths) and lengths.count(max(lengths)) == 1
+                # Only meaningful for single choice (one right option).
+                longest = (q.type == "single_choice" and lengths[q.correct[0]] == max(lengths)
+                           and lengths.count(max(lengths)) == 1)
                 if _BLOCK_WORD.search(" ".join([q.question, q.explanation, *q.options])):
                     problems.append("mentions a block number")
                 key = " ".join(q.question.casefold().split())
@@ -164,9 +203,10 @@ async def main() -> None:
 
                 results.append({
                     "course_id": course_id, "quiz": n + 1, "n": i, "seconds": round(seconds, 1),
-                    "question": q.question, "options": q.options, "marked": marked,
+                    "type": q.type, "question": q.question, "options": q.options, "marked": marked,
                     "judge_correct": judged, "about_subject": v.get("about_subject"),
                     "judge_note": v.get("note", ""), "correct_is_longest": longest,
+                    "guess_without_material": g, "guessable": g == marked,
                     "explanation": q.explanation, "source": q.source,
                     "block": generator.question_blocks.get(q.question, ""), "problems": problems,
                 })
@@ -178,7 +218,9 @@ async def main() -> None:
     questions = [r for r in results if "question" in r]
     failed = [r for r in results if "error" in r and "question" not in r]
     total = len(questions) or 1
-    key_ok = sum(1 for r in questions if r["judge_correct"] == [r["marked"]])
+    key_ok = sum(1 for r in questions if r["judge_correct"] == r["marked"])
+    singles = [r for r in questions if r["type"] == "single_choice"]
+    multiples = [r for r in questions if r["type"] == "multiple_choice"]
     wrong_key = sum(1 for r in questions if any(p.startswith("WRONG KEY") for p in r["problems"]))
     ambiguous = sum(1 for r in questions if any(p.startswith("ambiguous") for p in r["problems"]))
     unsupported = sum(1 for r in questions if "no option follows from the material" in r["problems"])
@@ -190,11 +232,22 @@ async def main() -> None:
     print(f"QUIZ EVAL {args.label or ''}  courses={course_ids}  lang={args.lang}  "
           f"model={settings.QUIZ_MODEL or settings.MISTRAL_MODEL}  judge={judge_model}")
     print("=" * 72)
-    print(f"Questions      : {len(questions)}   (quizzes failed: {len(failed)})")
+    print(f"Questions      : {len(questions)} ({len(singles)} single, {len(multiples)} multiple)   "
+          f"(quizzes failed: {len(failed)})")
     print(f"Key correct    : {key_ok}/{len(questions)} ({100 * key_ok / total:.0f}%)  "
           f"| wrong key {wrong_key} | ambiguous {ambiguous} | not in material {unsupported}")
+    for name, group in (("single choice", singles), ("multiple choice", multiples)):
+        if group:
+            good = sum(1 for r in group if r["judge_correct"] == r["marked"])
+            print(f"  {name:<15}: {good}/{len(group)} key correct")
     print(f"About subject  : {len(questions) - off_subject}/{len(questions)}")
-    print(f"Right=longest  : {longest}/{len(questions)} ({100 * longest / total:.0f}%, chance ~25%)")
+    for name, group, chance in (("single choice", singles, "~25%"), ("multiple choice", multiples, "~5%")):
+        if group:
+            n_guess = sum(1 for r in group if r["guessable"])
+            print(f"Guessable      : {name}: {n_guess}/{len(group)} ({100 * n_guess / len(group):.0f}%, "
+                  f"chance {chance}) right WITHOUT the material")
+    print(f"Right=longest  : {longest}/{len(singles)} single-choice questions "
+          f"({100 * longest / (len(singles) or 1):.0f}%, chance ~25%)")
     if times:
         print(f"Time per quiz  : median {times[len(times) // 2]:.0f}s, max {times[-1]:.0f}s")
 
@@ -205,17 +258,27 @@ async def main() -> None:
             print(f"  course {r['course_id']} quiz {r['quiz']} Q{r['n']}: {'; '.join(r['problems'])}")
             print(f"     {r['question']}")
             for i, o in enumerate(r["options"]):
-                print(f"       {'*' if LETTERS[i] == r['marked'] else ' '} {LETTERS[i]}) {o}")
+                print(f"       {'*' if LETTERS[i] in r['marked'] else ' '} {LETTERS[i]}) {o}")
             if r["judge_note"]:
                 print(f"     judge: {r['judge_note']}")
+
+    guessable = [r for r in questions if r["guessable"]]
+    if guessable:
+        print("\nRight without the material (check if the options give the answer away):")
+        for r in guessable:
+            print(f"  course {r['course_id']} quiz {r['quiz']} Q{r['n']} [{r['type']}]: {r['question']}")
+            for i, o in enumerate(r["options"]):
+                print(f"       {'*' if LETTERS[i] in r['marked'] else ' '} {LETTERS[i]}) {o}")
 
     out = RESULTS_DIR / f"quiz_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
     out.mkdir(parents=True, exist_ok=True)
     (out / "results.json").write_text(json.dumps({
         "config": {**vars(args), "model": settings.QUIZ_MODEL or settings.MISTRAL_MODEL, "judge": judge_model},
-        "summary": {"questions": len(questions), "key_correct": key_ok, "wrong_key": wrong_key,
+        "summary": {"questions": len(questions), "single_choice": len(singles),
+                    "multiple_choice": len(multiples), "key_correct": key_ok, "wrong_key": wrong_key,
                     "ambiguous": ambiguous, "not_in_material": unsupported, "off_subject": off_subject,
-                    "correct_is_longest": longest, "failed_quizzes": len(failed)},
+                    "correct_is_longest": longest, "failed_quizzes": len(failed),
+                    "guessable": sum(1 for r in questions if r["guessable"])},
         "results": results,
     }, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"\nSaved: {out / 'results.json'}   ({time.perf_counter() - t_start:.0f}s)")

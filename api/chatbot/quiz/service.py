@@ -3,7 +3,7 @@ Quizzes in a chat: create one, answer its questions, show it.
 
 A quiz is two messages in the chat thread, like a question and its answer:
 
-    user       content_type "quiz_request"  {"scope", "count", "topic"}
+    user       content_type "quiz_request"  {"scope", "count", "topic", "types"}
     assistant  content_type "quiz"          the Quiz JSON (schemas.py)
 
 So it takes part in everything a chat already does: the thread order,
@@ -21,7 +21,15 @@ import random
 import re
 
 from chatbot.quiz.generator import QuizGenerationError, QuizGenerator
-from chatbot.quiz.schemas import QUESTION_COUNTS, Quiz, QuizQuestion, QuizScope, check_answer
+from chatbot.quiz.schemas import (
+    QUESTION_COUNTS,
+    QUESTION_TYPES,
+    Quiz,
+    QuizQuestion,
+    QuizScope,
+    check_answer,
+    normalise_types,
+)
 from chatbot.repositories.message_repository import MessageRepository
 from chatbot.repositories.quiz_repository import QuizRepository
 from chatbot.repositories.session_repository import SessionRepository
@@ -55,6 +63,8 @@ def quiz_request_view(message) -> dict:
         "scope": data.get("scope", "course"),
         "count": data.get("count"),
         "topic": data.get("topic"),
+        # Chosen question types; None = "Mixed".
+        "types": data.get("types"),
         # Set for "Retry mistakes": id of the quiz the questions come from.
         "retry_of": data.get("retry_of"),
     }
@@ -117,7 +127,10 @@ def text_for_llm(message, answers: list | None = None) -> str:
         lines = [f"(Quiz with {len(quiz.questions)} questions:)"]
         for i, q in enumerate(quiz.questions):
             right = "; ".join(q.options[c] for c in q.correct)
-            line = f"{i + 1}. {q.question} — right answer: {right}"
+            if q.type == "multiple_choice":
+                line = f"{i + 1}. (multiple choice) {q.question} — right answers: {right}"
+            else:
+                line = f"{i + 1}. {q.question} — right answer: {right}"
             answer = by_index.get(i)
             if answer is not None:
                 chosen = "; ".join(q.options[c] for c in json.loads(answer.answer) if 0 <= c < len(q.options))
@@ -233,9 +246,11 @@ class QuizService:
         count: int,
         topic: str | None = None,
         language: str | None = None,
+        types: list[str] | None = None,
     ) -> dict:
         """
         Generates a quiz and appends it to the chat (request + quiz message).
+        types: question types the student chose; None / [] = "Mixed".
         Returns {"request": message, "quiz": message, "title": new title or None}.
         """
         session = self.session_repo.get(session_id)
@@ -244,6 +259,12 @@ class QuizService:
         if count not in QUESTION_COUNTS:
             raise QuizError("bad_count", f"count must be one of {QUESTION_COUNTS}")
         topic = (topic or "").strip()[:300] or None
+        try:
+            chosen = normalise_types(types)
+        except ValueError as e:
+            raise QuizError("bad_types", str(e))
+        # Stored as None when it means "all types" (Mixed).
+        types = None if chosen == list(QUESTION_TYPES) else chosen
 
         thread = self.message_repo.get_active_thread(session_id)
         chat_text = self._chat_text(thread) if scope == "chat" else None
@@ -258,7 +279,7 @@ class QuizService:
         try:
             quiz = await self.generator.generate(
                 course_ids=course_ids, count=count, language=language,
-                scope=scope, topic=topic, chat_text=chat_text,
+                scope=scope, topic=topic, chat_text=chat_text, types=types,
             )
         except QuizGenerationError as e:
             raise QuizError("no_material", str(e), 422)
@@ -267,7 +288,8 @@ class QuizService:
         request_message = self.message_repo.create(
             session_id=session_id,
             role="user",
-            content=json.dumps({"scope": scope, "count": count, "topic": topic}, ensure_ascii=False),
+            content=json.dumps({"scope": scope, "count": count, "topic": topic, "types": types},
+                               ensure_ascii=False),
             content_type="quiz_request",
             parent_id=parent_id,
         )

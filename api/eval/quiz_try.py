@@ -8,6 +8,7 @@ Run from the api/ folder (like the other eval scripts):
     python -m eval.quiz_try 12 --count 10 --lang ru
     python -m eval.quiz_try 12 --chat "Wie läuft eine Zukunftswerkstatt ab?"   # scope "chat"
     python -m eval.quiz_try 12 --out quiz.json          # also save the JSON
+    python -m eval.quiz_try 12 --types multiple_choice  # only multiple choice (default: Mixed)
 """
 
 import argparse
@@ -32,6 +33,8 @@ async def main() -> None:
     p.add_argument("--topic", default=None)
     p.add_argument("--chat", default=None, help="chat text -> scope 'chat'")
     p.add_argument("--out", default="", help="save the quiz JSON to this file")
+    p.add_argument("--types", nargs="*", default=None,
+                   help="single_choice multiple_choice (default: Mixed)")
     args = p.parse_args()
 
     load_env_file()
@@ -56,13 +59,14 @@ async def main() -> None:
         scope="chat" if args.chat else "course",
         topic=args.topic,
         chat_text=args.chat,
+        types=args.types,
     )
     print(f"\n{len(quiz.questions)} questions in {time.perf_counter() - t:.1f}s "
           f"(scope={quiz.scope}, topic={quiz.topic!r}, language={quiz.language})\n")
     for n, q in enumerate(quiz.questions, 1):
-        print(f"{n}. {q.question}")
+        print(f"{n}. [{q.type}] {q.question}")
         for i, option in enumerate(q.options):
-            print(f"   {'*' if i in q.correct else ' '} {'ABCD'[i]}) {option}")
+            print(f"   {'*' if i in q.correct else ' '} {'ABCDE'[i]}) {option}")
         print(f"   -> {q.explanation}")
         print(f"   source: {q.source}" + (f" (page {q.page})" if q.page else "") + "\n")
     if args.out:

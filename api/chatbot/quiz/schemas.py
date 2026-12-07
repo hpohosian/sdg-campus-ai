@@ -24,10 +24,11 @@ LLM output, so a broken or incomplete quiz never reaches the student.
       ]
     }
 
-"correct" is a list on purpose: single choice has exactly one index,
-later question types (multiple choice) can have several without a change
-of the format. Other later types (gap text, free text) add their own
-fields; "type" tells the frontend how to draw a question.
+"correct" is a list: single choice has exactly one index, multiple choice
+("type": "multiple_choice", 5 options, 2-3 right, "select all that apply")
+several. Later types (gap text, free text) add their own fields; "type"
+tells the frontend how to draw a question. Quizzes stored before multiple
+choice existed have no other type and stay valid.
 """
 
 import re
@@ -43,6 +44,16 @@ DEFAULT_QUESTION_COUNT = 5
 
 QuizScope = Literal["chat", "course"]
 
+# Question types the generator can write. The student picks some of them
+# when creating a quiz, or none = "Mixed" (all of them, mixed).
+QuestionType = Literal["single_choice", "multiple_choice"]
+QUESTION_TYPES: tuple[str, ...] = ("single_choice", "multiple_choice")
+
+# Multiple choice: how many options, and how many of them may be right.
+# At least 2 right (else it is single choice), never all (else no thinking needed).
+MULTIPLE_OPTIONS = (4, 5)
+MULTIPLE_MIN_CORRECT = 2
+
 # Any whitespace incl. line/paragraph separators (U+2028/2029) and
 # zero-width spaces: LLM output sometimes has them where a normal space
 # belongs ("kaum\u2028Informationen" showed as "kaumInformationen").
@@ -54,7 +65,7 @@ def _clean(text: str) -> str:
 
 
 class QuizQuestion(BaseModel):
-    type: Literal["single_choice"] = "single_choice"
+    type: QuestionType = "single_choice"
     question: str = Field(min_length=5, max_length=600)
     options: list[str] = Field(min_length=2, max_length=6)
     correct: list[int] = Field(min_length=1)
@@ -87,6 +98,12 @@ class QuizQuestion(BaseModel):
             raise ValueError("'correct' points to an option that does not exist")
         if self.type == "single_choice" and len(self.correct) != 1:
             raise ValueError("single_choice needs exactly one correct option")
+        if self.type == "multiple_choice":
+            if len(self.options) not in MULTIPLE_OPTIONS:
+                raise ValueError(f"multiple_choice needs {' or '.join(map(str, MULTIPLE_OPTIONS))} options")
+            if not MULTIPLE_MIN_CORRECT <= len(self.correct) < len(self.options):
+                raise ValueError(f"multiple_choice needs {MULTIPLE_MIN_CORRECT} or more correct "
+                                 "options, but not all")
         return self
 
 
@@ -117,5 +134,22 @@ class Quiz(BaseModel):
 
 
 def check_answer(question: QuizQuestion, answer: list[int]) -> bool:
-    """Is the student's answer right? (Order does not matter.)"""
+    """
+    Is the student's answer right? (Order does not matter.)
+    Multiple choice counts only when it is complete: all right options
+    chosen and no wrong one.
+    """
     return sorted(set(answer)) == sorted(question.correct)
+
+
+def normalise_types(types: list[str] | None) -> list[str]:
+    """
+    The question types of a new quiz: the chosen ones in a fixed order, or
+    all of them for "Mixed" (None / empty list). Unknown types -> ValueError.
+    """
+    if not types:
+        return list(QUESTION_TYPES)
+    unknown = [t for t in types if t not in QUESTION_TYPES]
+    if unknown:
+        raise ValueError(f"unknown question type(s): {', '.join(unknown)}")
+    return [t for t in QUESTION_TYPES if t in types]

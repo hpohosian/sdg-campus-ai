@@ -2,13 +2,14 @@
 Quiz endpoints (see chatbot/quiz/service.py).
 
     POST /sessions/{session_id}/quiz
-        {"scope": "course"|"chat", "count": 3|5|10|20, "topic": "...", "language": "de"}
+        {"scope": "course"|"chat", "count": 3|5|10|20, "topic": "...", "language": "de",
+         "types": ["single_choice", "multiple_choice"]}       (types empty/null = "Mixed")
         -> {"request": MessageResponse, "quiz": MessageResponse, "title": str|null}
         Generates the quiz (takes ~10-30 s) and appends it to the chat.
         Counted by the strict LLM rate limit.
 
     POST /sessions/{session_id}/quiz/{message_id}/answer
-        {"question_index": 0, "answer": [2]}
+        {"question_index": 0, "answer": [2]}       (multiple choice: [0, 3])
         -> {"question_index", "result": {...answered question...}, "quiz": {...}}
         Checked on the server; a question can be answered once.
 
@@ -66,6 +67,7 @@ async def create_quiz(
             count=request.count,
             topic=request.topic,
             language=request.language,
+            types=request.types,
         )
     except QuizError as e:
         raise _http_error(e)

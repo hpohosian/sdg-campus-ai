@@ -13,7 +13,13 @@ The LLM never writes a source itself: every question names the number of
 the material block it is based on, and the backend fills in the citation
 link and page from that block's metadata (same links as in chat answers).
 
-Big quizzes are generated in parts of at most 10 questions, in parallel,
+Question types: the student chooses some (or "Mixed" = all). The backend
+first makes a plan, e.g. 5 questions mixed -> 3 single choice + 2 multiple
+choice, and tells the LLM exactly how many of each type to write. A
+multiple-choice question that came back with only one right option is kept
+as single choice when that type is allowed, so the mix may differ a little.
+
+Big quizzes are generated in parts of at most 5 questions, in parallel,
 each part with its own blocks. Invalid questions (wrong JSON, 3 options,
 "correct" out of range, duplicates, ...) are dropped; missing ones are
 requested once more.
@@ -27,7 +33,7 @@ import time
 
 from pydantic import ValidationError
 
-from chatbot.quiz.schemas import Quiz, QuizQuestion, QuizScope
+from chatbot.quiz.schemas import QUESTION_TYPES, Quiz, QuizQuestion, QuizScope, normalise_types
 from rag.retriever import Retriever
 
 try:
@@ -44,6 +50,7 @@ MAX_BLOCKS_PER_CALL = 16
 BLOCK_MAX_CHARS = 1800        # longer chunks are shortened ...
 TABLE_MAX_CHARS = 4000        # ... tables a bit less (they are dense)
 MIN_BLOCK_CHARS = 200         # too short to ask something sensible about
+MIXED_MULTIPLE_SHARE = 0.4    # "Mixed": share of multiple choice (5 -> 2, 10 -> 4)
 
 # "laut Block 2", "(Block 3)", "according to block 1", "в блоке 2", "согласно блоку 4" ...
 # The model sometimes cites our internal block numbers; the student has no
@@ -66,22 +73,66 @@ def _remove_block_refs(text: str) -> str:
 
 QUIZ_SYSTEM_PROMPT = """You write quiz questions that help students check their understanding of their course materials.
 
-You get numbered blocks of course material. Write exactly {count} questions in {language}.
+You get numbered blocks of course material. Write exactly {count} questions in {language}: {type_counts}.
 
 RULES
 - Every question must be answerable from ONE block alone. Put that block's number in "block". Never use knowledge from outside the blocks.
 - The student never sees the blocks: never mention "block", its number or "the text above" in a question, option or explanation. Write questions as if about the subject itself (not "According to block 2, what ..." but "What ...").
-- Ask about the subject matter: facts, concepts, relationships, reasons, numbers that matter. Never about file names, page numbers, authors of a document, its layout, or the organisation of the course itself (who coaches it, how many hours it takes, dates).
-- Each question has exactly 4 options and exactly one correct option ("correct" = its index, 0-3).
-- Wrong options must sound plausible to someone who did not study the material, but be clearly wrong according to the block.
-- The right option must NOT be recognisable by its form. All 4 options have the same kind, structure and length; the right one is not the longest or the most detailed one. Do not make wrong options obviously wrong with words like "only", "exclusively", "always", "never", "completely" (or their equivalents in {language}) unless the right option uses such words too.
+- Ask about the subject matter: facts, concepts, relationships, reasons, numbers that matter. Never about file names, page numbers, authors of a document, its layout, or the organisation of the course itself: who coaches it, how many hours or months it takes, dates, which meetings are online or in person, what has to be handed in (portfolio, presentation).
+- Wrong options must sound plausible to someone who did not study the material, but be clearly wrong according to the block. Make them wrong in a way only the material tells: a wrong number, a wrong actor or place, a property that belongs to another concept from the material, cause and effect swapped.
+- Never build a wrong option by negating or reversing a right one ("X is important" -> "X plays a minor role", "with Y" -> "without Y", "connects A and B" -> "separates A and B"). Such pairs give the answer away: the student only has to spot the opposite.
+- The right option(s) must NOT be recognisable by their form. All options have the same kind, structure and length; a right one is not the longest or the most detailed one. Do not make wrong options obviously wrong with words like "only", "exclusively", "always", "never", "completely", "without" (or their equivalents in {language}, e.g. "nur", "ausschließlich", "ohne") unless the right options use such words too. Every option is a positive statement of the same kind.
 - No "all of the above" / "none of the above", no trick questions, no negative questions ("Which is NOT ...").
 - Spread the questions over different blocks and topics. Never two questions about the same fact.
-- "explanation": 1-2 sentences why the correct option is right, based on the block.
+- "explanation": 1-2 sentences why the correct option(s) are right, based on the block.
 - Write question, options and explanation in {language}, also when the block is in another language. Keep names and technical terms as they are in the material.
 
+QUESTION TYPES
+{type_rules}
+
 Answer with JSON only:
-{{"questions": [{{"question": "...", "options": ["...", "...", "...", "..."], "correct": 0, "explanation": "...", "block": 1}}]}}"""
+{{"questions": [{examples}]}}"""
+
+TYPE_RULES = {
+    "single_choice": (
+        '- "single_choice": exactly 4 options, exactly ONE of them is correct. '
+        '"correct": a list with its index, e.g. [2].'
+    ),
+    "multiple_choice": (
+        '- "multiple_choice": exactly 5 options, 2 or 3 of them are correct (vary it between questions). '
+        "Every correct option must be fully true according to the block on its own; every other option clearly "
+        "false according to the block - no option that is only partly right. The question must not tell how many "
+        'options are correct (ask "Which of the following ...?", not "Which two ..."). '
+        '"correct": a list with the indexes of ALL correct options, e.g. [0, 3].'
+    ),
+}
+
+TYPE_EXAMPLES = {
+    "single_choice": ('{"type": "single_choice", "question": "...", "options": ["...", "...", "...", "..."], '
+                      '"correct": [0], "explanation": "...", "block": 1}'),
+    "multiple_choice": ('{"type": "multiple_choice", "question": "...", "options": ["...", "...", "...", "...", "..."], '
+                        '"correct": [1, 3], "explanation": "...", "block": 2}'),
+}
+
+
+def plan_types(count: int, types: list[str]) -> list[str]:
+    """
+    Type of every question, in random order. One type -> all questions of
+    it; several -> multiple choice gets MIXED_MULTIPLE_SHARE, the rest is
+    single choice (later types will get their own shares here).
+    """
+    if len(types) == 1:
+        return [types[0]] * count
+    n_multiple = round(count * MIXED_MULTIPLE_SHARE) if "multiple_choice" in types else 0
+    plan = ["multiple_choice"] * n_multiple + ["single_choice"] * (count - n_multiple)
+    random.shuffle(plan)
+    return plan
+
+
+def _type_counts(plan: list[str]) -> str:
+    """["single_choice", "multiple_choice", "single_choice"] -> "2 single_choice and 1 multiple_choice"."""
+    parts = [f"{plan.count(t)} {t}" for t in QUESTION_TYPES if t in plan]
+    return " and ".join(parts)
 
 
 class QuizGenerationError(Exception):
@@ -109,6 +160,7 @@ class QuizGenerator:
         scope: QuizScope = "course",
         topic: str | None = None,
         chat_text: str | None = None,
+        types: list[str] | None = None,
     ) -> Quiz:
         """
         course_ids: the course of the chat, or all enrolled courses for a
@@ -116,6 +168,7 @@ class QuizGenerator:
         scope: "course" = the whole course (or `topic` in it), "chat" =
             what the current chat was about (`chat_text`).
         language: code of the quiz language ("de", "en", "ru", "uk").
+        types: question types to use; None / [] = "Mixed" (all types).
         """
         t0 = time.perf_counter()
         query = (topic or "").strip()
@@ -132,7 +185,9 @@ class QuizGenerator:
         if not chunks:
             raise QuizGenerationError("no course material found for this quiz")
 
-        questions = await self._write_questions(chunks, count, language, query)
+        allowed = normalise_types(types)
+        plan = plan_types(count, allowed)
+        questions = await self._write_questions(chunks, plan, language, query, allowed)
         if not questions:
             raise QuizGenerationError("the language model returned no usable questions")
 
@@ -140,10 +195,11 @@ class QuizGenerator:
             scope=scope,
             topic=topic or None,
             language=language,
-            questions=questions[:count],
+            questions=self._pick(questions, plan),
         )
-        print(f"[quiz] {len(quiz.questions)}/{count} questions from {len(chunks)} blocks "
-              f"({scope}, topic={topic!r}) in {(time.perf_counter() - t0):.1f}s")
+        got = _type_counts([q.type for q in quiz.questions])
+        print(f"[quiz] {len(quiz.questions)}/{count} questions ({got}; planned {_type_counts(plan)}) "
+              f"from {len(chunks)} blocks ({scope}, topic={topic!r}) in {(time.perf_counter() - t0):.1f}s")
         return quiz
 
     # ─────────────────────────────────────────
@@ -195,16 +251,15 @@ class QuizGenerator:
     # Questions
     # ─────────────────────────────────────────
 
-    async def _write_questions(self, chunks: list[dict], count: int, language: str, topic: str) -> list[QuizQuestion]:
+    async def _write_questions(self, chunks: list[dict], plan: list[str], language: str, topic: str,
+                               allowed: list[str]) -> list[QuizQuestion]:
         # Parts of at most QUESTIONS_PER_CALL questions, each with its own blocks.
-        sizes = [QUESTIONS_PER_CALL] * (count // QUESTIONS_PER_CALL)
-        if count % QUESTIONS_PER_CALL:
-            sizes.append(count % QUESTIONS_PER_CALL)
-        groups = [chunks[i::len(sizes)] for i in range(len(sizes))]
+        parts = [plan[i:i + QUESTIONS_PER_CALL] for i in range(0, len(plan), QUESTIONS_PER_CALL)]
+        groups = [chunks[i::len(parts)] for i in range(len(parts))]
 
         results = await asyncio.gather(
-            *(self._call(group[:MAX_BLOCKS_PER_CALL], size, language, topic, avoid=[])
-              for group, size in zip(groups, sizes)),
+            *(self._call(group[:MAX_BLOCKS_PER_CALL], part, language, topic, allowed, avoid=[])
+              for group, part in zip(groups, parts)),
             return_exceptions=True,
         )
         questions: list[QuizQuestion] = []
@@ -214,16 +269,42 @@ class QuizGenerator:
                 continue
             self._add_unique(questions, result)
 
-        # One more try for missing questions, with all blocks.
-        missing = count - len(questions)
-        if missing > 0:
+        # One more try for missing questions (per type), with all blocks.
+        missing = self._missing(questions, plan)
+        if missing:
             try:
-                extra = await self._call(chunks[:MAX_BLOCKS_PER_CALL], missing, language, topic,
+                extra = await self._call(chunks[:MAX_BLOCKS_PER_CALL], missing, language, topic, allowed,
                                          avoid=[q.question for q in questions])
                 self._add_unique(questions, extra)
             except Exception as e:
-                print(f"[quiz] retry for {missing} missing questions failed: {e!r}")
+                print(f"[quiz] retry for {len(missing)} missing questions failed: {e!r}")
         return questions
+
+    @staticmethod
+    def _missing(questions: list[QuizQuestion], plan: list[str]) -> list[str]:
+        """The planned types not covered yet, e.g. ["multiple_choice"]."""
+        have = [q.type for q in questions]
+        missing = []
+        for t in QUESTION_TYPES:
+            missing += [t] * max(0, plan.count(t) - have.count(t))
+        # Extra questions of another type can fill the gap: only ask for
+        # what is missing in total.
+        return missing[:max(0, len(plan) - len(questions))] if len(questions) < len(plan) else []
+
+    @staticmethod
+    def _pick(questions: list[QuizQuestion], plan: list[str]) -> list[QuizQuestion]:
+        """
+        The quiz: as close to the plan as the questions allow (planned number
+        of each type first, then whatever is left), in random order.
+        """
+        picked, rest = [], list(questions)
+        for t in QUESTION_TYPES:
+            of_type = [q for q in rest if q.type == t][:plan.count(t)]
+            picked += of_type
+            rest = [q for q in rest if q not in of_type]
+        picked += rest[:len(plan) - len(picked)]
+        random.shuffle(picked)
+        return picked
 
     @staticmethod
     def _add_unique(questions: list[QuizQuestion], new: list[QuizQuestion]) -> None:
@@ -234,8 +315,8 @@ class QuizGenerator:
                 seen.add(key)
                 questions.append(q)
 
-    async def _call(self, chunks: list[dict], count: int, language: str, topic: str,
-                    avoid: list[str]) -> list[QuizQuestion]:
+    async def _call(self, chunks: list[dict], plan: list[str], language: str, topic: str,
+                    allowed: list[str], avoid: list[str]) -> list[QuizQuestion]:
         """One LLM call: blocks in, validated questions out."""
         language_name = _LANGUAGE_NAMES.get(language, language)
         blocks = []
@@ -252,17 +333,25 @@ class QuizGenerator:
             user.append("Do NOT repeat these questions:\n" + "\n".join(f"- {q}" for q in avoid) + "\n")
         user.append("\n\n".join(blocks))
 
+        types = [t for t in QUESTION_TYPES if t in plan]
+        system = QUIZ_SYSTEM_PROMPT.format(
+            count=len(plan),
+            language=language_name,
+            type_counts=_type_counts(plan),
+            type_rules="\n".join(TYPE_RULES[t] for t in types),
+            examples=", ".join(TYPE_EXAMPLES[t] for t in types),
+        )
         messages = [
-            {"role": "system", "content": QUIZ_SYSTEM_PROMPT.format(count=count, language=language_name)},
+            {"role": "system", "content": system},
             {"role": "user", "content": "\n".join(user)},
         ]
         kwargs = {"response_format": {"type": "json_object"}}
         if self.model:
             kwargs["model"] = self.model
         raw = await self.llm.chat(messages, **kwargs)
-        return self._parse(raw, chunks)
+        return self._parse(raw, chunks, allowed)
 
-    def _parse(self, raw: str, chunks: list[dict]) -> list[QuizQuestion]:
+    def _parse(self, raw: str, chunks: list[dict], allowed: list[str] | None = None) -> list[QuizQuestion]:
         """LLM JSON -> valid questions. Broken questions are skipped, not fatal."""
         text = re.sub(r"^```(?:json)?\s*|\s*```$", "", (raw or "").strip())
         try:
@@ -278,6 +367,7 @@ class QuizGenerator:
         if not isinstance(items, list):
             return []
 
+        allowed = allowed or list(QUESTION_TYPES)
         out = []
         for item in items:
             if not isinstance(item, dict):
@@ -286,8 +376,15 @@ class QuizGenerator:
                 block = int(item.get("block", 0))
                 chunk = chunks[block - 1] if 1 <= block <= len(chunks) else None
                 correct = item.get("correct")
-                correct = [int(c) for c in correct] if isinstance(correct, list) else [int(correct)]
+                correct = sorted({int(c) for c in correct}) if isinstance(correct, list) else [int(correct)]
+                qtype = item.get("type") or ("multiple_choice" if len(correct) > 1 else "single_choice")
+                if qtype == "multiple_choice" and len(correct) == 1 and "single_choice" in allowed:
+                    # Only one right option: that is a single-choice question.
+                    qtype = "single_choice"
+                if qtype not in allowed:
+                    raise ValueError(f"type {qtype!r} was not asked for")
                 question = QuizQuestion(
+                    type=qtype,
                     question=_remove_block_refs(str(item.get("question", ""))),
                     options=[_remove_block_refs(str(o)) for o in item.get("options", [])],
                     correct=correct,
@@ -295,7 +392,7 @@ class QuizGenerator:
                     source=Retriever._format_source_label(chunk["metadata"]) if chunk else "",
                     page=(chunk["metadata"].get("page") or None) if chunk else None,
                 )
-                if len(question.options) != 4:
+                if question.type == "single_choice" and len(question.options) != 4:
                     raise ValueError(f"{len(question.options)} options instead of 4")
                 if any(_BLOCK_LEFT.search(t) for t in [question.question, question.explanation, *question.options]):
                     raise ValueError("mentions an internal block number")
