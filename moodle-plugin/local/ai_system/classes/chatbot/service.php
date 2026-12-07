@@ -219,7 +219,8 @@ class service {
         int $count,
         string $topic,
         string $language,
-        int $userid = 0
+        int $userid = 0,
+        array $types = []
     ): array {
         return $this->client->post(
             "/sessions/{$session_id}/quiz",
@@ -228,6 +229,8 @@ class service {
                 'count'    => $count,
                 'topic'    => $topic !== '' ? $topic : null,
                 'language' => $language !== '' ? $language : null,
+                // Empty = "Mixed" (the backend picks the types).
+                'types'    => $types ?: null,
             ],
             self::user_or_current($userid)
         );

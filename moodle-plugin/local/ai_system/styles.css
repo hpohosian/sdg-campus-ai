@@ -1635,6 +1635,16 @@ body.pagelayout-embedded.ai-chatbot-page .ai-chatbot-layout {
 .ai-quiz-option.is-correct .ai-quiz-key { background: var(--ai-success-text); color: #fff; border-color: transparent; }
 .ai-quiz-option.is-wrong .ai-quiz-key { background: var(--ai-danger-text); color: #fff; border-color: transparent; }
 
+/* Multiple choice: square checkboxes, "select all that apply", right options the student missed */
+.ai-message-content .ai-quiz-hint { margin: -6px 0 12px; font-size: 13px; color: var(--ai-text-secondary); }
+.ai-quiz-option[role="checkbox"] .ai-quiz-key { border-radius: 6px; font-size: 11px; color: transparent; }
+.ai-quiz-option[role="checkbox"].is-selected .ai-quiz-key,
+.ai-quiz-option[role="checkbox"].is-correct .ai-quiz-key,
+.ai-quiz-option[role="checkbox"].is-wrong .ai-quiz-key { color: #fff; }
+.ai-quiz-option.is-missed { border-color: var(--ai-success-text); border-style: dashed; }
+.ai-quiz-option.is-missed .ai-quiz-key { border-color: var(--ai-success-text); border-style: dashed; }
+.ai-quiz-option-note { display: block; font-size: 12px; color: var(--ai-success-text); margin-top: 2px; }
+
 .ai-quiz-error { font-size: 13px; color: var(--ai-danger-text); min-height: 0; }
 .ai-quiz-error:not(:empty) { margin-top: 8px; }
 

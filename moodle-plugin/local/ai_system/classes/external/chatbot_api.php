@@ -576,14 +576,19 @@ class chatbot_api extends external_api {
             'topic'      => new external_value(PARAM_TEXT, 'Optional topic', VALUE_DEFAULT, ''),
             'language'   => new external_value(PARAM_ALPHANUMEXT, 'Quiz language; empty = current Moodle language',
                                                VALUE_DEFAULT, ''),
+            'types'      => new external_multiple_structure(
+                new external_value(PARAM_ALPHANUMEXT, 'Question type: single_choice, multiple_choice'),
+                'Question types; empty = mixed', VALUE_DEFAULT, []
+            ),
         ]);
     }
 
-    public static function create_quiz($session_id, $scope = 'course', $count = 5, $topic = '', $language = '') {
+    public static function create_quiz($session_id, $scope = 'course', $count = 5, $topic = '', $language = '',
+                                       $types = []) {
         global $USER;
         $params = self::validate_parameters(self::create_quiz_parameters(), [
             'session_id' => $session_id, 'scope' => $scope, 'count' => $count,
-            'topic' => $topic, 'language' => $language,
+            'topic' => $topic, 'language' => $language, 'types' => $types,
         ]);
 
         $context = \context_system::instance();
@@ -598,7 +603,7 @@ class chatbot_api extends external_api {
         $service = new \local_ai_system\chatbot\service();
         $response = $service->create_quiz(
             $params['session_id'], $scope, (int) $params['count'],
-            trim($params['topic']), $language, (int) $USER->id
+            trim($params['topic']), $language, (int) $USER->id, array_values($params['types'])
         );
 
         if ($error = self::quiz_error($response)) {

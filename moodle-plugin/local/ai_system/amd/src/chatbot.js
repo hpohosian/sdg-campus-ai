@@ -2786,6 +2786,10 @@ scale = 2;
             correct: 'Correct.',
             wrong: 'Not quite.',
             chooseFirst: 'Choose an answer first',
+            selectAll: 'Select all that apply',
+            foundOf: (k, n) => `You found ${k} of ${n} right options.`,
+            missed: 'right, not chosen',
+            typeNames: {single_choice: 'single choice', multiple_choice: 'multiple choice'},
             checkFailed: 'Your answer couldn\'t be checked. Try again.',
             scoreOf: (k, n) => `${k} of ${n}`,
             scoreLabel: 'correct',
@@ -2855,10 +2859,13 @@ scale = 2;
             const T = this.QUIZ_TEXT;
             const what = request.retry_of ? T.retryLabel
                 : (request.topic || (request.scope === 'chat' ? T.thisChat : T.wholeCourse));
+            // Chosen question types ("multiple choice"); nothing for Mixed.
+            const types = Array.isArray(request.types) && request.types.length
+                ? request.types.map(t => T.typeNames[t] || t).join(', ') : '';
             const chip = document.createElement('span');
             chip.className = 'ai-quiz-request';
             chip.innerHTML = '<i class="fa fa-graduation-cap" aria-hidden="true"></i>'
-                + `<span>${this.escapeHtml([T.quiz, request.count ? T.questions(request.count) : '', what]
+                + `<span>${this.escapeHtml([T.quiz, request.count ? T.questions(request.count) : '', types, what]
                     .filter(Boolean).join(' · '))}</span>`;
             return chip;
         },
@@ -2917,24 +2924,33 @@ scale = 2;
             const esc = (t) => this.escapeHtml(t);
             const q = view.quiz.questions[view.current];
             const answered = Array.isArray(q.answer);
+            const multiple = q.type === 'multiple_choice';
+            const selected = view.selected || [];
             const el = document.createElement('div');
 
             const options = q.options.map((text, i) => {
+                const right = (q.correct || []).includes(i);
                 let cls = '';
+                let note = '';
                 if (answered) {
-                    if ((q.correct || []).includes(i)) {
+                    if (right && q.answer.includes(i)) {
                         cls = ' is-correct';
+                    } else if (right) {
+                        // Single choice: the right option; multiple choice: a right option the student missed.
+                        cls = multiple ? ' is-missed' : ' is-correct';
+                        note = multiple ? `<span class="ai-quiz-option-note">${esc(T.missed)}</span>` : '';
                     } else if (q.answer.includes(i)) {
                         cls = ' is-wrong';
                     }
-                } else if (view.selected === i) {
+                } else if (selected.includes(i)) {
                     cls = ' is-selected';
                 }
-                const checked = answered ? q.answer.includes(i) : view.selected === i;
-                return `<button type="button" class="ai-quiz-option${cls}" data-option="${i}" role="radio"`
-                    + ` aria-checked="${checked}"${answered ? ' disabled' : ''}>`
-                    + `<span class="ai-quiz-key">${'ABCDEF'[i]}</span>`
-                    + `<span class="ai-quiz-option-text">${esc(text)}</span></button>`;
+                const checked = answered ? q.answer.includes(i) : selected.includes(i);
+                const key = multiple ? `<i class="fa fa-check" aria-hidden="true"></i>` : 'ABCDEF'[i];
+                return `<button type="button" class="ai-quiz-option${cls}" data-option="${i}"`
+                    + ` role="${multiple ? 'checkbox' : 'radio'}" aria-checked="${checked}"${answered ? ' disabled' : ''}>`
+                    + `<span class="ai-quiz-key">${key}</span>`
+                    + `<span class="ai-quiz-option-text">${esc(text)}${note}</span></button>`;
             }).join('');
 
             const qs = view.quiz.questions;
@@ -2964,15 +2980,20 @@ scale = 2;
             }
 
             el.innerHTML = `<p class="ai-quiz-question">${esc(q.question)}</p>`
-                + `<div class="ai-quiz-options" role="radiogroup">${options}</div>`
+                + (multiple ? `<p class="ai-quiz-hint">${esc(T.selectAll)}</p>` : '')
+                + `<div class="ai-quiz-options" role="${multiple ? 'group' : 'radiogroup'}">${options}</div>`
                 + `<div class="ai-quiz-error" role="alert">${esc(view.error)}</div>`
                 + `<div class="ai-quiz-feedback"></div>`
                 + `<div class="ai-quiz-actions"><div class="ai-quiz-nav">${nav}</div>${action}</div>`;
 
             if (answered) {
                 const feedback = el.querySelector('.ai-quiz-feedback');
+                // Multiple choice, not quite right: how many of the right options were found.
+                const found = multiple && !q.is_correct
+                    ? ' ' + T.foundOf(q.answer.filter(i => (q.correct || []).includes(i)).length, (q.correct || []).length)
+                    : '';
                 feedback.innerHTML = `<p><strong class="${q.is_correct ? 'is-correct' : 'is-wrong'}">`
-                    + `${esc(q.is_correct ? T.correct : T.wrong)}</strong> ${esc(q.explanation || '')}</p>`;
+                    + `${esc((q.is_correct ? T.correct : T.wrong) + found)}</strong> ${esc(q.explanation || '')}</p>`;
                 if (q.source) {
                     // Same source card as in normal answers.
                     const src = document.createElement('div');
@@ -3021,7 +3042,14 @@ scale = 2;
             const action = e.target.closest('[data-action]')?.dataset.action;
 
             if (option && !option.disabled && !view.busy) {
-                view.selected = Number(option.dataset.option);
+                const i = Number(option.dataset.option);
+                if (view.quiz.questions[view.current]?.type === 'multiple_choice') {
+                    // Checkboxes: click toggles the option.
+                    const chosen = view.selected || [];
+                    view.selected = chosen.includes(i) ? chosen.filter(x => x !== i) : [...chosen, i];
+                } else {
+                    view.selected = [i];
+                }
                 view.error = '';
                 this.drawQuiz(card);
             } else if (step) {
@@ -3056,7 +3084,7 @@ scale = 2;
             if (view.busy) {
                 return;
             }
-            if (view.selected === null) {
+            if (!view.selected || !view.selected.length) {
                 view.error = this.QUIZ_TEXT.chooseFirst;
                 this.drawQuiz(card);
                 return;
@@ -3072,7 +3100,7 @@ scale = 2;
                         session_id: this.state.sessionId,
                         message_id: view.messageId,
                         question_index: view.current,
-                        answer: [view.selected],
+                        answer: [...view.selected].sort((a, b) => a - b),
                     }
                 }])[0];
                 if (res.error) {
@@ -3181,7 +3209,8 @@ scale = 2;
                 + `${esc([T.quiz, quiz.topic].filter(Boolean).join(' · '))}</span>`
                 + `<span class="ai-quiz-count">${answered ? esc(T.scoreOf(score, total) + ' ' + T.scoreLabel) : ''}</span></div>`;
             quiz.questions.forEach((q, i) => {
-                html += `<div class="ai-quiz-print-q"><p class="ai-quiz-question">${i + 1}. ${esc(q.question)}</p><ul>`;
+                const hint = q.type === 'multiple_choice' ? ` <em>(${esc(T.selectAll)})</em>` : '';
+                html += `<div class="ai-quiz-print-q"><p class="ai-quiz-question">${i + 1}. ${esc(q.question)}${hint}</p><ul>`;
                 q.options.forEach((o, k) => {
                     const right = (q.correct || []).includes(k);
                     const chosen = (q.answer || []).includes(k);
@@ -3255,7 +3284,9 @@ scale = 2;
             box.addEventListener('click', (e) => {
                 e.stopPropagation();
                 const chip = e.target.closest('.ai-quiz-chip');
-                if (chip) {
+                if (chip && chip.parentElement.dataset.group === 'types') {
+                    this.toggleQuizTypeChip(chip);
+                } else if (chip) {
                     chip.parentElement.querySelectorAll('.ai-quiz-chip').forEach(c => c.classList.remove('is-on'));
                     chip.classList.add('is-on');
                 }
@@ -3274,10 +3305,14 @@ scale = 2;
             document.getElementById('ai-quiz-start').addEventListener('click', () => {
                 const value = (group) => box.querySelector(`[data-group="${group}"] .is-on`)?.dataset.value;
                 const topicInput = document.getElementById('ai-quiz-topic');
+                // Question types: [] = Mixed.
+                const types = [...box.querySelectorAll('[data-group="types"] .is-on')]
+                    .map(c => c.dataset.value).filter(v => v !== 'mixed');
                 const request = {
                     scope: value('scope') === 'chat' ? 'chat' : 'course',
                     count: Number(value('count')) || 5,
                     topic: topicInput.value.trim() || null,
+                    types,
                 };
                 topicInput.value = '';
                 close();
@@ -3286,7 +3321,29 @@ scale = 2;
         },
 
         /**
-         * Is this chat message a request for a quiz? Returns {scope, count, topic}
+         * Question types in the setup: "Mixed" and single types are never on at
+         * the same time. Mixed -> the types go off; a type -> Mixed goes off;
+         * the last type off -> back to Mixed (so something is always chosen).
+         *
+         * @param {HTMLElement} chip The clicked chip
+         */
+        toggleQuizTypeChip(chip) {
+            const chips = [...chip.parentElement.querySelectorAll('.ai-quiz-chip')];
+            const mixed = chips.find(c => c.dataset.value === 'mixed');
+            const types = chips.filter(c => c !== mixed);
+            if (chip === mixed) {
+                types.forEach(c => c.classList.remove('is-on'));
+                mixed.classList.add('is-on');
+            } else {
+                chip.classList.toggle('is-on');
+                const anyType = types.some(c => c.classList.contains('is-on'));
+                mixed.classList.toggle('is-on', !anyType);
+            }
+            chips.forEach(c => c.setAttribute('aria-pressed', String(c.classList.contains('is-on'))));
+        },
+
+        /**
+         * Is this chat message a request for a quiz? Returns {scope, count, topic, types}
          * or null. Only clear requests count ("Teste mich zu X", "Make me a quiz
          * about this chat", "Проверь меня по теме X", "Quiz: X"); a question
          * ABOUT quizzes or tests ("Was ist ein Quiz?") is answered normally.
@@ -3296,7 +3353,26 @@ scale = 2;
          */
         detectQuizRequest(text) {
             const COUNTS = [3, 5, 10, 20];
-            const t = text.trim();
+            let t = text.trim();
+
+            // Question type: "mit Multiple Choice", "Multiple-Choice-Quiz", "с несколькими правильными ответами".
+            let types = [];
+            const tp = new RegExp(
+                // (?<!\\p{L}): "in" must be a word, not the end of "ein".
+                '(?:(?<![\\p{L}])(?:mit|with|als|as|in|в|с|з|у)\\s+)?(?:(?:nur|only|только|лише|тільки)\\s+)?'
+                + '(?:(multiple[\\s-]?choice|mehrfach(?:auswahl|antwort)\\p{L}*|мульти[\\s-]?чо[йи]с\\p{L}*'
+                + '|(?:нескольк|кільк)\\p{L}*\\s+(?:правильн\\p{L}*\\s+)?(?:ответ|вариант|відповід|варіант)\\p{L}*)'
+                + '|(single[\\s-]?choice|einfachauswahl\\p{L}*|сингл[\\s-]?чо[йи]с\\p{L}*'
+                + '|(?:одн\\p{L}*)\\s+правильн\\p{L}*\\s+(?:ответ|вариант|відповід|варіант)\\p{L}*))'
+                + '(?:[\\s-]+(?:fragen|questions?|вопрос\\p{L}*|питан\\p{L}*))?-?',
+                'iu'
+            ).exec(t);
+            if (tp) {
+                types = [tp[1] ? 'multiple_choice' : 'single_choice'];
+                // Removed before the intent check: "Mach mir ein Multiple-Choice-Quiz" -> "Mach mir ein Quiz".
+                t = t.replace(tp[0], ' ').replace(/\s+/g, ' ').trim();
+            }
+
             const intent = new RegExp(
                 '^(?:bitte\\s+|please\\s+|пожалуйста,?\\s+|будь ласка,?\\s+)?(?:'
                 + '(?:kannst du\\s+(?:mir\\s+)?|can you\\s+(?:give\\s+me\\s+|make\\s+me\\s+)?)?'
@@ -3339,7 +3415,7 @@ scale = 2;
                     + '(?:(?:dem|der|den|die|das|the|теме|темі)(?![\\p{L}]))?\\s*', 'iu'), '')
                 .replace(/[\s?!.,:;]+$/u, '')
                 .trim();
-            return {scope, count, topic: topic || null};
+            return {scope, count, topic: topic || null, types};
         },
 
         /** The chat language chosen in the header ("" = original). */
@@ -3347,7 +3423,7 @@ scale = 2;
             return document.querySelector('#ai-language-dropdown .ai-language-option.selected')?.dataset.language || '';
         },
 
-        async startQuiz({scope = 'course', count = 5, topic = null} = {}) {
+        async startQuiz({scope = 'course', count = 5, topic = null, types = []} = {}) {
             if (this.state.isStreaming) {
                 return;
             }
@@ -3361,7 +3437,7 @@ scale = 2;
             userWrap.querySelector('.ai-message-actions').innerHTML = '';
             const userContent = userWrap.querySelector('.ai-message-content');
             userContent.innerHTML = '';
-            userContent.appendChild(this.quizRequestChip({scope, count, topic}));
+            userContent.appendChild(this.quizRequestChip({scope, count, topic, types}));
             const bubble = this.createAssistantBubble();
             const botWrap = bubble.closest('.ai-message');
             botWrap.querySelector('.ai-message-actions').innerHTML = '';
@@ -3383,6 +3459,7 @@ scale = 2;
                         count,
                         topic: topic || '',
                         language: this.currentChatLanguage(),
+                        types: types || [],
                     }
                 }])[0];
 
