@@ -28,6 +28,8 @@ def _try_answer(q: dict) -> list[int]:
     """A (usually wrong) answer the API accepts: A+B, A, or words A, B ... for the gaps."""
     if q["type"] == "multiple_choice":
         return [0, 1]
+    if q["type"] == "matching":
+        return list(range(len(q["items"])))
     if q["type"] == "gap_fill":
         return list(range(len(re.findall(r"\{\d\}", q["question"]))))
     return [0]
@@ -46,7 +48,7 @@ def main() -> None:
     p.add_argument("--topic", default=None)
     p.add_argument("--lang", default=None)
     p.add_argument("--types", nargs="*", default=None,
-                   help="single_choice multiple_choice true_false gap_fill (default: Mixed)")
+                   help="single_choice multiple_choice true_false gap_fill matching (default: Mixed)")
     args = p.parse_args()
 
     load_env_file()
@@ -96,7 +98,8 @@ def main() -> None:
         print(f"1. quiz created in {time.perf_counter() - t:.1f}s: {len(quiz['questions'])} questions "
               f"({kinds.count('single_choice')} single, {kinds.count('multiple_choice')} multiple, "
               f"{kinds.count('true_false')} true/false, "
-              f"{kinds.count('gap_fill')} gap fill), "
+              f"{kinds.count('gap_fill')} gap fill, "
+              f"{kinds.count('matching')} matching), "
               f"language {quiz['language']}, chat title {created['title']!r}")
 
         leaked = [i for i, q in enumerate(quiz["questions"]) if "correct" in q or "explanation" in q]

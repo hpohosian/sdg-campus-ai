@@ -32,6 +32,9 @@ or [1]. Gap fill ("type": "gap_fill") is a sentence with gaps {1}, {2}
 in "question"; "options" is the word bank (right words + wrong ones) and
 "correct" lists the right word for each gap IN GAP ORDER (so here the order
 of "correct" matters, and an answer is [word for {1}, word for {2}]).
+Matching ("type": "matching"): "items" are the terms on the left (3-4),
+"options" the descriptions to choose from (one per item, plus at most one
+that fits none), "correct" the right option for each item IN ITEM ORDER.
 "type" tells the frontend how to draw a question. Quizzes stored before multiple
 choice existed have no other type and stay valid.
 """
@@ -52,8 +55,16 @@ QuizScope = Literal["chat", "course"]
 
 # Question types the generator can write. The student picks some of them
 # when creating a quiz, or none = "Mixed" (all of them, mixed).
-QuestionType = Literal["single_choice", "multiple_choice", "true_false", "gap_fill"]
-QUESTION_TYPES: tuple[str, ...] = ("single_choice", "multiple_choice", "true_false", "gap_fill")
+QuestionType = Literal["single_choice", "multiple_choice", "true_false", "gap_fill", "matching"]
+QUESTION_TYPES: tuple[str, ...] = ("single_choice", "multiple_choice", "true_false", "gap_fill", "matching")
+
+# Types whose answer is one option per gap / item, in order (not a set).
+ORDERED_TYPES = ("gap_fill", "matching")
+
+# Matching: 3-4 pairs; the options may have one extra description that
+# fits no item, so the last pair is not found just by elimination.
+MATCHING_ITEMS = (3, 4)
+MATCHING_MAX_EXTRA = 1
 
 # Gap fill: gaps are written {1}, {2} in the sentence; 1-3 gaps, and the
 # word bank has 2-4 wrong words more than there are gaps (at most 6 words).
@@ -95,18 +106,25 @@ class QuizQuestion(BaseModel):
     question: str = Field(min_length=5, max_length=600)
     options: list[str] = Field(min_length=2, max_length=6)
     correct: list[int] = Field(min_length=1)
+    # Matching only: the terms on the left (options are the descriptions).
+    items: list[str] = Field(default_factory=list, max_length=MATCHING_ITEMS[-1])
     explanation: str = Field(default="", max_length=1500)
     # Citation as the chat answers have it: a markdown link to the file,
     # copied from the context label (never invented by the model).
     source: str = Field(default="", max_length=1000)
     page: int | None = None
 
+    def key(self) -> str:
+        """For finding duplicates: the question text (matching: + its terms,
+        because several matching questions may share "Match the terms.")."""
+        return " ".join(" | ".join([self.question, *self.items]).casefold().split())
+
     @field_validator("question", "explanation", "source", mode="before")
     @classmethod
     def _strip(cls, value):
         return _clean(value) if isinstance(value, str) else value
 
-    @field_validator("options")
+    @field_validator("options", "items")
     @classmethod
     def _options(cls, options: list[str]) -> list[str]:
         options = [_clean(o) for o in options]
@@ -140,6 +158,16 @@ class QuizQuestion(BaseModel):
             for c in self.correct:
                 if re.search(r"(?<!\w)" + re.escape(self.options[c].casefold()) + r"(?!\w)", text):
                     raise ValueError(f"right word {self.options[c]!r} is already in the sentence")
+        if self.type == "matching":
+            n = len(self.items)
+            if n not in MATCHING_ITEMS:
+                raise ValueError(f"matching needs {' or '.join(map(str, MATCHING_ITEMS))} items, got {n}")
+            if len(self.correct) != n:
+                raise ValueError(f"{n} items but {len(self.correct)} right options")
+            if not n <= len(self.options) <= n + MATCHING_MAX_EXTRA:
+                raise ValueError(f"matching needs {n} or {n + MATCHING_MAX_EXTRA} options, got {len(self.options)}")
+        elif self.items:
+            raise ValueError("only matching questions have items")
         if self.type == "multiple_choice":
             if len(self.options) not in MULTIPLE_OPTIONS:
                 raise ValueError(f"multiple_choice needs {' or '.join(map(str, MULTIPLE_OPTIONS))} options")
@@ -160,7 +188,7 @@ class Quiz(BaseModel):
     def _no_duplicate_questions(self):
         seen = set()
         for q in self.questions:
-            key = " ".join(q.question.casefold().split())
+            key = q.key()
             if key in seen:
                 raise ValueError(f"duplicate question: {q.question[:60]}")
             seen.add(key)
@@ -179,9 +207,10 @@ def check_answer(question: QuizQuestion, answer: list[int]) -> bool:
     """
     Is the student's answer right? Choice types: order does not matter, and
     multiple choice counts only when it is complete (all right options, no
-    wrong one). Gap fill: every gap has its right word (order matters).
+    wrong one). Gap fill / matching: every gap / item has its right option
+    (order matters).
     """
-    if question.type == "gap_fill":
+    if question.type in ORDERED_TYPES:
         return list(answer) == list(question.correct)
     return sorted(set(answer)) == sorted(question.correct)
 
@@ -189,7 +218,8 @@ def check_answer(question: QuizQuestion, answer: list[int]) -> bool:
 def shuffle_options(question: QuizQuestion) -> QuizQuestion:
     """
     Random option order (LLMs put the right answer first far too often).
-    True/false keeps "true, false"; gap fill keeps "correct" in gap order.
+    True/false keeps "true, false"; gap fill / matching keep "correct" in
+    gap / item order.
     """
     if question.type == "true_false":
         return question
@@ -198,7 +228,7 @@ def shuffle_options(question: QuizQuestion) -> QuizQuestion:
     correct = [order.index(c) for c in question.correct]
     return question.model_copy(update={
         "options": [question.options[i] for i in order],
-        "correct": correct if question.type == "gap_fill" else sorted(correct),
+        "correct": correct if question.type in ORDERED_TYPES else sorted(correct),
     })
 
 
@@ -208,6 +238,14 @@ def fill_gaps(question: QuizQuestion, words: list[int]) -> str:
         i = int(m.group(1)) - 1
         return question.options[words[i]] if i < len(words) and 0 <= words[i] < len(question.options) else "___"
     return GAP_MARK.sub(word, question.question)
+
+
+def match_pairs(question: QuizQuestion, chosen: list[int]) -> str:
+    """Matching: "Term A → description; Term B → description"."""
+    return "; ".join(
+        f"{item} → {question.options[c] if i < len(chosen) and 0 <= (c := chosen[i]) < len(question.options) else '?'}"
+        for i, item in enumerate(question.items)
+    )
 
 
 def normalise_types(types: list[str] | None) -> list[str]:

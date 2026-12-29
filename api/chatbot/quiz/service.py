@@ -26,9 +26,11 @@ from chatbot.quiz.schemas import (
     Quiz,
     QuizQuestion,
     GAP_MARK,
+    ORDERED_TYPES,
     QuizScope,
     check_answer,
     fill_gaps,
+    match_pairs,
     normalise_types,
     shuffle_options,
 )
@@ -85,6 +87,8 @@ def quiz_view(message, answers: list | None, content: str | None = None) -> dict
     questions = []
     for i, q in enumerate(quiz.questions):
         item = {"type": q.type, "question": q.question, "options": q.options}
+        if q.items:
+            item["items"] = q.items          # matching: the terms on the left
         answer = by_index.get(i)
         if answer is not None:
             item.update({
@@ -136,6 +140,8 @@ def text_for_llm(message, answers: list | None = None) -> str:
             elif q.type == "gap_fill":
                 line = (f"{i + 1}. (fill in the gaps) {GAP_MARK.sub('___', q.question)} — right: "
                         f"{fill_gaps(q, q.correct)}")
+            elif q.type == "matching":
+                line = f"{i + 1}. (matching) {q.question} — right: {match_pairs(q, q.correct)}"
             else:
                 line = f"{i + 1}. {q.question} — right answer: {right}"
             answer = by_index.get(i)
@@ -143,6 +149,8 @@ def text_for_llm(message, answers: list | None = None) -> str:
                 given = json.loads(answer.answer)
                 if q.type == "gap_fill":
                     chosen = fill_gaps(q, given)
+                elif q.type == "matching":
+                    chosen = match_pairs(q, given)
                 else:
                     chosen = "; ".join(q.options[c] for c in given if 0 <= c < len(q.options))
                 line += f" — student answered: {chosen} ({'right' if answer.is_correct else 'WRONG'})"
@@ -160,7 +168,7 @@ def text_for_llm(message, answers: list | None = None) -> str:
 # ─────────────────────────────────────────
 
 _TRANSLATE_QUIZ_PROMPT = """Translate every string of the JSON array into {language}.
-They are one quiz question, its answer options and its explanation, for students.
+They are one quiz question, its answer options (for a matching question: then its terms) and its explanation, for students.
 Keep names, technical terms, abbreviations and numbers as they are; keep the meaning exact, so the right option stays right.
 Gaps written {{1}}, {{2}} stay exactly as they are; the options are then the words for these gaps: translate them so they fit the gaps.
 Answer with JSON only: {{"t": [...]}} with exactly {count} strings, in the same order."""
@@ -168,7 +176,7 @@ Answer with JSON only: {{"t": [...]}} with exactly {count} strings, in the same 
 
 async def _translate_question(llm, model, question: QuizQuestion, language_name: str) -> QuizQuestion | None:
     """One question (question, options, explanation) -> translated copy, or None."""
-    strings = [question.question, *question.options, question.explanation or "-"]
+    strings = [question.question, *question.options, *question.items, question.explanation or "-"]
     messages = [
         {"role": "system", "content": _TRANSLATE_QUIZ_PROMPT.format(language=language_name, count=len(strings))},
         {"role": "user", "content": json.dumps(strings, ensure_ascii=False)},
@@ -186,9 +194,11 @@ async def _translate_question(llm, model, question: QuizQuestion, language_name:
                 raise ValueError(f"got {len(out) if isinstance(out, list) else type(out)} strings, "
                                  f"expected {len(strings)}")
             n = len(question.options)
+            m = len(question.items)
             translated = question.model_copy(update={
                 "question": out[0] or question.question,
                 "options": [o or question.options[i] for i, o in enumerate(out[1:1 + n])],
+                "items": [t or question.items[i] for i, t in enumerate(out[1 + n:1 + n + m])],
                 "explanation": "" if out[-1].strip() == "-" else out[-1],
             })
             return QuizQuestion.model_validate(translated.model_dump())  # no empty / duplicate options
@@ -338,11 +348,11 @@ class QuizService:
         if not 0 <= question_index < len(quiz.questions):
             raise QuizError("bad_question", "No such question")
         question = quiz.questions[question_index]
-        if question.type == "gap_fill":
-            # One word per gap, in gap order.
+        if question.type in ORDERED_TYPES:
+            # One word per gap / one description per item, in order.
             answer = [int(a) for a in answer]
             if len(answer) != len(question.correct) or len(set(answer)) != len(answer):
-                raise QuizError("bad_answer", "Fill every gap with a different word")
+                raise QuizError("bad_answer", "Fill every gap / match every item, each option once")
         else:
             answer = sorted({int(a) for a in answer})
         if not answer or any(a < 0 or a >= len(question.options) for a in answer):

@@ -1646,6 +1646,24 @@ body.pagelayout-embedded.ai-chatbot-page .ai-chatbot-layout {
 .ai-quiz-options--tf { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .ai-quiz-options--tf .ai-quiz-option { justify-content: center; }
 .ai-quiz-options--tf .ai-quiz-option-text { flex: 0 1 auto; }
+/* Matching: term | dropdown per row */
+.ai-quiz-match { display: flex; flex-direction: column; gap: 8px; }
+.ai-quiz-match-row {
+    display: grid; grid-template-columns: minmax(110px, 1fr) 2fr; gap: 12px; align-items: center;
+    padding: 8px 12px; border: 1px solid var(--ai-border); border-radius: 10px;
+}
+.ai-quiz-match-term { font-weight: 500; }
+.ai-quiz-match-select {
+    width: 100%; padding: 6px 8px; font: inherit; font-size: 14px; color: var(--ai-text-primary);
+    background: var(--ai-bg-0); border: 1px solid var(--ai-border-strong); border-radius: 8px;
+}
+.ai-quiz-match-row.is-correct { border-color: var(--ai-success-text); background: var(--ai-success-bg); }
+.ai-quiz-match-row.is-wrong { border-color: var(--ai-danger-text); background: var(--ai-danger-bg); }
+.ai-quiz-match-row.is-wrong .ai-quiz-match-choice { text-decoration: line-through; color: var(--ai-danger-text); }
+.ai-quiz-match-right { display: block; margin-top: 2px; font-weight: 500; color: var(--ai-success-text); }
+.ai-quiz-match-right::before { content: "→ "; }
+@media (max-width: 560px) { .ai-quiz-match-row { grid-template-columns: 1fr; gap: 6px; } }
+
 /* Gap fill: sentence with gap buttons, word bank below */
 .ai-message-content .ai-quiz-gap-sentence { line-height: 2.2; }
 .ai-quiz-gap {

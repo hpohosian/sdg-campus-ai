@@ -51,6 +51,7 @@ from eval.run_eval import RESULTS_DIR, load_env_file, with_retry
 JUDGE_PROMPT = """You check a multiple-choice quiz question that was written from a piece of course material.
 
 You get the MATERIAL and the QUESTION with its options (A, B, ...). Any number of options may be right. You are NOT told which option is meant to be right.
+If the question has numbered TERMS (matching): give for each term, in term order, the letter of the description that fits it.
 If the question is a sentence with gaps {1}, {2}: give the letters of the words that fill the gaps, IN GAP ORDER (first the letter for {1}).
 If the question is a statement with the options true / false (e.g. "Richtig" / "Falsch"), pick the option that matches the material: "false" also when the statement changes a detail of the material (another number, actor, place).
 
@@ -64,7 +65,7 @@ Answer with JSON only:
 
 GUESS_PROMPT = """You get a quiz question about a university course, WITHOUT the course material.
 
-Pick the option(s) you think are meant to be right, using only the wording of the options and general knowledge. Any number of options may be right. Always pick at least one. For a sentence with gaps {1}, {2}: give one letter per gap, in gap order.
+Pick the option(s) you think are meant to be right, using only the wording of the options and general knowledge. Any number of options may be right. Always pick at least one. For a sentence with gaps {1}, {2}: give one letter per gap, in gap order. For numbered TERMS (matching): one letter per term, in term order.
 
 Answer with JSON only: {"correct": ["B"]}"""
 
@@ -72,7 +73,7 @@ LETTERS = "ABCDEF"
 
 
 def _letters(values, ordered: bool = False) -> list[str]:
-    """["b", "A "] -> ["A", "B"]; gap fill keeps the order (one letter per gap)."""
+    """["b", "A "] -> ["A", "B"]; gap fill / matching keep the order (one letter per gap / term)."""
     letters = [str(x).strip().upper()[:1] for x in values if str(x).strip()]
     return list(dict.fromkeys(letters)) if ordered else sorted(set(letters))
 _BLOCK_WORD = re.compile(r"\b(?:block|блок[а-яё]*)\s*\d+", re.IGNORECASE)
@@ -95,7 +96,7 @@ async def main() -> None:
     p.add_argument("--concurrency", type=int, default=3)
     p.add_argument("--label", default="")
     p.add_argument("--types", nargs="*", default=None,
-                   help="single_choice multiple_choice true_false gap_fill (default: Mixed)")
+                   help="single_choice multiple_choice true_false gap_fill matching (default: Mixed)")
     args = p.parse_args()
 
     load_env_file()
@@ -122,11 +123,16 @@ async def main() -> None:
 
     semaphore = asyncio.Semaphore(args.concurrency)
 
-    async def judge(question, block: str) -> dict:
+    def question_text(question) -> str:
+        """Question + options for the judge; matching also lists its numbered terms."""
         options = "\n".join(f"{LETTERS[i]}) {o}" for i, o in enumerate(question.options))
+        terms = "".join(f"\nTERM {i + 1}: {t}" for i, t in enumerate(question.items))
+        return f"{question.question}{terms}\n{options}"
+
+    async def judge(question, block: str) -> dict:
         messages = [
             {"role": "system", "content": JUDGE_PROMPT},
-            {"role": "user", "content": f"MATERIAL:\n{block[:4000]}\n\nQUESTION:\n{question.question}\n{options}"},
+            {"role": "user", "content": f"MATERIAL:\n{block[:4000]}\n\nQUESTION:\n{question_text(question)}"},
         ]
         async with semaphore:
             raw = await with_retry(
@@ -142,10 +148,9 @@ async def main() -> None:
 
     async def guess(question) -> list[str]:
         """The answer of an LLM that does NOT see the material."""
-        options = "\n".join(f"{LETTERS[i]}) {o}" for i, o in enumerate(question.options))
         messages = [
             {"role": "system", "content": GUESS_PROMPT},
-            {"role": "user", "content": f"QUESTION:\n{question.question}\n{options}"},
+            {"role": "user", "content": f"QUESTION:\n{question_text(question)}"},
         ]
         async with semaphore:
             raw = await with_retry(
@@ -155,7 +160,7 @@ async def main() -> None:
             )
         try:
             data = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip()))
-            return _letters(data.get("correct", []), ordered=question.type == "gap_fill")
+            return _letters(data.get("correct", []), ordered=question.type in ("gap_fill", "matching"))
         except (json.JSONDecodeError, AttributeError):
             return []
 
@@ -176,13 +181,13 @@ async def main() -> None:
             seconds = time.perf_counter() - t
 
             verdicts = await asyncio.gather(*(
-                judge(q, generator.question_blocks.get(q.question, "")) for q in quiz.questions
+                judge(q, generator.question_blocks.get(q.key(), "")) for q in quiz.questions
             ))
             guesses = await asyncio.gather(*(guess(q) for q in quiz.questions))
             seen = set()
             for i, (q, v, g) in enumerate(zip(quiz.questions, verdicts, guesses), 1):
                 marked = [LETTERS[c] for c in q.correct]
-                judged = _letters(v.get("correct", []), ordered=q.type == "gap_fill")
+                judged = _letters(v.get("correct", []), ordered=q.type in ("gap_fill", "matching"))
                 problems = []
                 if v.get("error"):
                     problems.append(v["error"])
@@ -198,25 +203,25 @@ async def main() -> None:
                 # Only meaningful for single choice (one right option).
                 longest = (q.type == "single_choice" and lengths[q.correct[0]] == max(lengths)
                            and lengths.count(max(lengths)) == 1)
-                if _BLOCK_WORD.search(" ".join([q.question, q.explanation, *q.options])):
+                if _BLOCK_WORD.search(" ".join([q.question, q.explanation, *q.options, *q.items])):
                     problems.append("mentions a block number")
-                key = " ".join(q.question.casefold().split())
+                key = q.key()
                 if key in seen:
                     problems.append("duplicate question")
                 seen.add(key)
                 if not q.source:
                     problems.append("no source")
-                if not generator.question_blocks.get(q.question):
+                if not generator.question_blocks.get(q.key()):
                     problems.append("(block not found for judging)")
 
                 results.append({
                     "course_id": course_id, "quiz": n + 1, "n": i, "seconds": round(seconds, 1),
-                    "type": q.type, "question": q.question, "options": q.options, "marked": marked,
+                    "type": q.type, "question": q.question, "items": q.items, "options": q.options, "marked": marked,
                     "judge_correct": judged, "about_subject": v.get("about_subject"),
                     "judge_note": v.get("note", ""), "correct_is_longest": longest,
                     "guess_without_material": g, "guessable": g == marked,
                     "explanation": q.explanation, "source": q.source,
-                    "block": generator.question_blocks.get(q.question, ""), "problems": problems,
+                    "block": generator.question_blocks.get(q.key(), ""), "problems": problems,
                 })
             bad = sum(1 for r in results[-len(quiz.questions):] if r["problems"])
             print(f"course {course_id} quiz {n + 1}: {len(quiz.questions)} questions in {seconds:.0f}s, "
@@ -231,6 +236,7 @@ async def main() -> None:
     multiples = [r for r in questions if r["type"] == "multiple_choice"]
     true_false = [r for r in questions if r["type"] == "true_false"]
     gap_fill = [r for r in questions if r["type"] == "gap_fill"]
+    matching = [r for r in questions if r["type"] == "matching"]
     wrong_key = sum(1 for r in questions if any(p.startswith("WRONG KEY") for p in r["problems"]))
     ambiguous = sum(1 for r in questions if any(p.startswith("ambiguous") for p in r["problems"]))
     unsupported = sum(1 for r in questions if "no option follows from the material" in r["problems"])
@@ -243,18 +249,19 @@ async def main() -> None:
           f"model={settings.QUIZ_MODEL or settings.MISTRAL_MODEL}  judge={judge_model}")
     print("=" * 72)
     print(f"Questions      : {len(questions)} ({len(singles)} single, {len(multiples)} multiple, "
-          f"{len(true_false)} true/false, {len(gap_fill)} gap fill)   "
+          f"{len(true_false)} true/false, {len(gap_fill)} gap fill, {len(matching)} matching)   "
           f"(quizzes failed: {len(failed)})")
     print(f"Key correct    : {key_ok}/{len(questions)} ({100 * key_ok / total:.0f}%)  "
           f"| wrong key {wrong_key} | ambiguous {ambiguous} | not in material {unsupported}")
     for name, group in (("single choice", singles), ("multiple choice", multiples), ("true/false", true_false),
-                        ("gap fill", gap_fill)):
+                        ("gap fill", gap_fill), ("matching", matching)):
         if group:
             good = sum(1 for r in group if r["judge_correct"] == r["marked"])
             print(f"  {name:<15}: {good}/{len(group)} key correct")
     print(f"About subject  : {len(questions) - off_subject}/{len(questions)}")
     for name, group, chance in (("single choice", singles, "~25%"), ("multiple choice", multiples, "~5%"),
-                                ("true/false", true_false, "~50%"), ("gap fill", gap_fill, "~5-25%")):
+                                ("true/false", true_false, "~50%"), ("gap fill", gap_fill, "~5-25%"),
+                                ("matching", matching, "~5%")):
         if group:
             n_guess = sum(1 for r in group if r["guessable"])
             print(f"Guessable      : {name}: {n_guess}/{len(group)} ({100 * n_guess / len(group):.0f}%, "
@@ -274,6 +281,8 @@ async def main() -> None:
         for r in problems:
             print(f"  course {r['course_id']} quiz {r['quiz']} Q{r['n']}: {'; '.join(r['problems'])}")
             print(f"     {r['question']}")
+            for k, t in enumerate(r.get("items") or []):
+                print(f"       term {k + 1}: {t} -> {r['marked'][k] if k < len(r['marked']) else '?'}")
             for i, o in enumerate(r["options"]):
                 print(f"       {'*' if LETTERS[i] in r['marked'] else ' '} {LETTERS[i]}) {o}")
             if r["judge_note"]:
@@ -284,6 +293,8 @@ async def main() -> None:
         print("\nRight without the material (check if the options give the answer away):")
         for r in guessable:
             print(f"  course {r['course_id']} quiz {r['quiz']} Q{r['n']} [{r['type']}]: {r['question']}")
+            for k, t in enumerate(r.get("items") or []):
+                print(f"       term {k + 1}: {t} -> {r['marked'][k] if k < len(r['marked']) else '?'}")
             for i, o in enumerate(r["options"]):
                 print(f"       {'*' if LETTERS[i] in r['marked'] else ' '} {LETTERS[i]}) {o}")
 
@@ -293,7 +304,7 @@ async def main() -> None:
         "config": {**vars(args), "model": settings.QUIZ_MODEL or settings.MISTRAL_MODEL, "judge": judge_model},
         "summary": {"questions": len(questions), "single_choice": len(singles),
                     "multiple_choice": len(multiples), "true_false": len(true_false),
-                    "gap_fill": len(gap_fill), "key_correct": key_ok, "wrong_key": wrong_key,
+                    "gap_fill": len(gap_fill), "matching": len(matching), "key_correct": key_ok, "wrong_key": wrong_key,
                     "ambiguous": ambiguous, "not_in_material": unsupported, "off_subject": off_subject,
                     "correct_is_longest": longest, "failed_quizzes": len(failed),
                     "guessable": sum(1 for r in questions if r["guessable"])},

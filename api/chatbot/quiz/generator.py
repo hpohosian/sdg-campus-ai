@@ -34,6 +34,7 @@ import time
 from pydantic import ValidationError
 
 from chatbot.quiz.schemas import (
+    ORDERED_TYPES,
     QUESTION_TYPES,
     Quiz,
     QuizQuestion,
@@ -61,7 +62,8 @@ MIN_BLOCK_CHARS = 200         # too short to ask something sensible about
 # Several types chosen ("Mixed" = all): questions are split by these weights.
 # All three types: 5 -> 2 single, 2 multiple, 1 true/false; 10 -> 5, 3, 2.
 # All four types: 5 -> 2 single, 1 multiple, 1 true/false, 1 gap fill; 10 -> 3, 3, 2, 2.
-TYPE_WEIGHTS = {"single_choice": 1.0, "multiple_choice": 0.75, "true_false": 0.5, "gap_fill": 0.6}
+# All five types: 5 -> one of each; 10 -> 3 single, 2 multiple, 2 true/false, 2 gap fill, 1 matching.
+TYPE_WEIGHTS = {"single_choice": 1.0, "multiple_choice": 0.75, "true_false": 0.5, "gap_fill": 0.6, "matching": 0.5}
 
 # "laut Block 2", "(Block 3)", "according to block 1", "в блоке 2", "согласно блоку 4" ...
 # The model sometimes cites our internal block numbers; the student has no
@@ -126,6 +128,13 @@ TYPE_RULES = {
         "number), so grammar does not give the answer away. A right word must not appear anywhere else in the "
         'sentence. No "options", no "correct".'
     ),
+    "matching": (
+        '- "matching": "question" is a short instruction ("Match the methods to their goals."). "pairs": 3 or 4 '
+        "pairs [term, description] from ONE block: the terms are of the same kind (methods, phases, actors, "
+        "plants ...), each description fits exactly ONE term according to the block and does not repeat the "
+        'term\'s name. "extra": one more description of the same kind that fits none of the terms (or "" if '
+        'none makes sense). Descriptions are short (max. 12 words) and similar in length. No "options", no "correct".'
+    ),
     "multiple_choice": (
         '- "multiple_choice": exactly 5 options, 2 or 3 of them are correct (vary it between questions). '
         "Every correct option must be fully true according to the block on its own; every other option clearly "
@@ -136,6 +145,8 @@ TYPE_RULES = {
 }
 
 TYPE_EXAMPLES = {
+    "matching": ('{"type": "matching", "question": "...", "pairs": [["...", "..."], ["...", "..."], ["...", "..."]], '
+                 '"extra": "...", "explanation": "...", "block": 5}'),
     "gap_fill": ('{"type": "gap_fill", "question": "... {1} ... {2} ...", "answers": ["...", "..."], '
                  '"distractors": ["...", "...", "..."], "explanation": "...", "block": 4}'),
     "true_false": '{"type": "true_false", "question": "...", "answer": false, "explanation": "...", "block": 3}',
@@ -349,9 +360,9 @@ class QuizGenerator:
 
     @staticmethod
     def _add_unique(questions: list[QuizQuestion], new: list[QuizQuestion]) -> None:
-        seen = {" ".join(q.question.casefold().split()) for q in questions}
+        seen = {q.key() for q in questions}
         for q in new:
-            key = " ".join(q.question.casefold().split())
+            key = q.key()
             if key not in seen:
                 seen.add(key)
                 questions.append(q)
@@ -431,9 +442,16 @@ class QuizGenerator:
                     answers = [str(a) for a in item.get("answers") or []]
                     distractors = [str(d) for d in item.get("distractors") or []]
                     item = {**item, "options": answers + distractors, "correct": list(range(len(answers)))}
+                elif qtype == "matching":
+                    # {"pairs": [[term, description], ...], "extra": "..."} -> items + options.
+                    pairs = [p for p in item.get("pairs") or [] if isinstance(p, (list, tuple)) and len(p) == 2]
+                    extra = str(item.get("extra") or "").strip()
+                    item = {**item, "items": [str(p[0]) for p in pairs],
+                            "options": [str(p[1]) for p in pairs] + ([extra] if extra else []),
+                            "correct": list(range(len(pairs)))}
                 correct = item.get("correct")
-                if qtype == "gap_fill":
-                    correct = [int(c) for c in correct]      # gap order matters
+                if qtype in ORDERED_TYPES:
+                    correct = [int(c) for c in correct]      # gap / item order matters
                 else:
                     correct = sorted({int(c) for c in correct}) if isinstance(correct, list) else [int(correct)]
                 qtype = qtype or ("multiple_choice" if len(correct) > 1 else "single_choice")
@@ -446,6 +464,7 @@ class QuizGenerator:
                     type=qtype,
                     question=_remove_block_refs(str(item.get("question", ""))),
                     options=[_remove_block_refs(str(o)) for o in item.get("options", [])],
+                    items=[_remove_block_refs(str(t)) for t in item.get("items", [])],
                     correct=correct,
                     explanation=_remove_block_refs(str(item.get("explanation", ""))),
                     source=Retriever._format_source_label(chunk["metadata"]) if chunk else "",
@@ -453,12 +472,13 @@ class QuizGenerator:
                 )
                 if question.type == "single_choice" and len(question.options) != 4:
                     raise ValueError(f"{len(question.options)} options instead of 4")
-                if any(_BLOCK_LEFT.search(t) for t in [question.question, question.explanation, *question.options]):
+                if any(_BLOCK_LEFT.search(t) for t in [question.question, question.explanation, *question.options,
+                                                    *question.items]):
                     raise ValueError("mentions an internal block number")
             except (ValidationError, ValueError, TypeError) as e:
                 print(f"[quiz] question skipped: {str(e).splitlines()[0][:150]}")
                 continue
             if chunk:
-                self.question_blocks[question.question] = chunk["text"]
+                self.question_blocks[question.key()] = chunk["text"]
             out.append(shuffle_options(question))
         return out

@@ -2789,12 +2789,16 @@ scale = 2;
             selectAll: 'Select all that apply',
             trueOrFalse: 'True or false?',
             fillGaps: 'Fill in the gaps',
+            matchHint: 'Match each term to its description',
+            matchAll: 'Match every term first',
+            choose: 'Choose…',
+            matchedOf: (k, n) => `You matched ${k} of ${n} correctly.`,
             fillAll: 'Fill every gap first',
             gapsOf: (k, n) => `You filled ${k} of ${n} gaps correctly.`,
             foundOf: (k, n) => `You found ${k} of ${n} right options.`,
             missed: 'right, not chosen',
             typeNames: {single_choice: 'single choice', multiple_choice: 'multiple choice', true_false: 'true/false',
-                gap_fill: 'gap fill'},
+                gap_fill: 'gap fill', matching: 'matching'},
             checkFailed: 'Your answer couldn\'t be checked. Try again.',
             scoreOf: (k, n) => `${k} of ${n}`,
             scoreLabel: 'correct',
@@ -2892,6 +2896,7 @@ scale = 2;
             };
             card.quizView = view;
             card.addEventListener('click', (e) => this.onQuizClick(e, card));
+            card.addEventListener('change', (e) => this.onQuizChange(e, card));
             this.drawQuiz(card);
         },
 
@@ -2970,6 +2975,46 @@ scale = 2;
             }).join('');
         },
 
+        /**
+         * Matching: one row per term with a dropdown of the descriptions. A
+         * description chosen in one row is disabled in the others. After
+         * checking: green / red rows, the right description next to a wrong one.
+         *
+         * @param {Object} q Question
+         * @param {Object} view Quiz view state
+         * @returns {string} HTML
+         */
+        quizMatchingHtml(q, view) {
+            const T = this.QUIZ_TEXT;
+            const esc = (t) => this.escapeHtml(t);
+            const answered = Array.isArray(q.answer);
+            const chosen = answered ? q.answer : (view.selected || []);
+            const rows = (q.items || []).map((term, k) => {
+                const mine = Number.isInteger(chosen[k]) ? chosen[k] : null;
+                let cls = '';
+                let field;
+                if (answered) {
+                    const right = (q.correct || [])[k];
+                    cls = mine === right ? ' is-correct' : ' is-wrong';
+                    field = `<span class="ai-quiz-match-choice">${esc(q.options[mine] ?? '')}</span>`;
+                    if (mine !== right && q.options[right] !== undefined) {
+                        field += `<span class="ai-quiz-match-right">${esc(q.options[right])}</span>`;
+                    }
+                } else {
+                    const opts = q.options.map((o, i) => {
+                        const taken = i !== mine && chosen.includes(i);
+                        return `<option value="${i}"${i === mine ? ' selected' : ''}${taken ? ' disabled' : ''}>`
+                            + `${esc(o)}</option>`;
+                    }).join('');
+                    field = `<select class="ai-quiz-match-select" data-item="${k}" aria-label="${esc(term)}">`
+                        + `<option value="">${esc(T.choose)}</option>${opts}</select>`;
+                }
+                return `<div class="ai-quiz-match-row${cls}"><span class="ai-quiz-match-term">${esc(term)}</span>`
+                    + `<span class="ai-quiz-match-field">${field}</span></div>`;
+            }).join('');
+            return `<div class="ai-quiz-match">${rows}</div>`;
+        },
+
         quizQuestionEl(view) {
             const T = this.QUIZ_TEXT;
             const esc = (t) => this.escapeHtml(t);
@@ -2978,6 +3023,7 @@ scale = 2;
             const multiple = q.type === 'multiple_choice';
             const trueFalse = q.type === 'true_false';
             const gapFill = q.type === 'gap_fill';
+            const matching = q.type === 'matching';
             const selected = view.selected || [];
             const el = document.createElement('div');
 
@@ -3051,8 +3097,13 @@ scale = 2;
                 }).join('') + `</div>`;
             }
 
+            if (matching) {
+                body = this.quizMatchingHtml(q, view);
+            }
+
             el.innerHTML = questionHtml
                 + (multiple ? `<p class="ai-quiz-hint">${esc(T.selectAll)}</p>` : '')
+                + (matching ? `<p class="ai-quiz-hint">${esc(T.matchHint)}</p>` : '')
                 + (gapFill ? `<p class="ai-quiz-hint">${esc(T.fillGaps)}</p>` : '')
                 + (trueFalse ? `<p class="ai-quiz-hint">${esc(T.trueOrFalse)}</p>` : '')
                 + body
@@ -3066,6 +3117,10 @@ scale = 2;
                 let found = multiple && !q.is_correct
                     ? ' ' + T.foundOf(q.answer.filter(i => (q.correct || []).includes(i)).length, (q.correct || []).length)
                     : '';
+                if (matching && !q.is_correct) {
+                    found = ' ' + T.matchedOf(q.answer.filter((o, k) => o === (q.correct || [])[k]).length,
+                        (q.correct || []).length);
+                }
                 if (gapFill && !q.is_correct) {
                     // Gap fill: how many gaps have their right word.
                     found = ' ' + T.gapsOf(q.answer.filter((w, g) => w === (q.correct || [])[g]).length,
@@ -3198,17 +3253,37 @@ scale = 2;
             view.selected = filled;
         },
 
+        /**
+         * Matching: a description was chosen in a row's dropdown.
+         *
+         * @param {Event} e Change event
+         * @param {HTMLElement} card The quiz card
+         */
+        onQuizChange(e, card) {
+            const select = e.target.closest('.ai-quiz-match-select');
+            const view = card.quizView;
+            if (!select || view.busy) {
+                return;
+            }
+            const q = view.quiz.questions[view.current];
+            const chosen = Array.from({length: (q.items || []).length}, (_, k) => (view.selected || [])[k] ?? null);
+            chosen[Number(select.dataset.item)] = select.value === '' ? null : Number(select.value);
+            view.selected = chosen;
+            view.error = '';
+            this.drawQuiz(card);
+        },
+
         async submitQuizAnswer(card) {
             const view = card.quizView;
             if (view.busy) {
                 return;
             }
             const q = view.quiz.questions[view.current];
-            if (q.type === 'gap_fill') {
-                const gaps = (q.question.match(/\{\d\}/g) || []).length;
+            if (q.type === 'gap_fill' || q.type === 'matching') {
+                const needed = q.type === 'matching' ? (q.items || []).length : (q.question.match(/\{\d\}/g) || []).length;
                 const filled = (view.selected || []).filter(w => Number.isInteger(w)).length;
-                if (filled < gaps) {
-                    view.error = this.QUIZ_TEXT.fillAll;
+                if (filled < needed) {
+                    view.error = q.type === 'matching' ? this.QUIZ_TEXT.matchAll : this.QUIZ_TEXT.fillAll;
                     this.drawQuiz(card);
                     return;
                 }
@@ -3229,8 +3304,9 @@ scale = 2;
                         session_id: this.state.sessionId,
                         message_id: view.messageId,
                         question_index: view.current,
-                        // Gap fill: one word per gap, in gap order; choice types: any order.
-                        answer: q.type === 'gap_fill' ? [...view.selected] : [...view.selected].sort((a, b) => a - b),
+                        // Gap fill / matching: one option per gap / term, in order; choice types: any order.
+                        answer: ['gap_fill', 'matching'].includes(q.type) ? [...view.selected]
+                            : [...view.selected].sort((a, b) => a - b),
                     }
                 }])[0];
                 if (res.error) {
@@ -3339,10 +3415,26 @@ scale = 2;
                 + `${esc([T.quiz, quiz.topic].filter(Boolean).join(' · '))}</span>`
                 + `<span class="ai-quiz-count">${answered ? esc(T.scoreOf(score, total) + ' ' + T.scoreLabel) : ''}</span></div>`;
             quiz.questions.forEach((q, i) => {
-                const hints = {multiple_choice: T.selectAll, true_false: T.trueOrFalse, gap_fill: T.fillGaps};
+                const hints = {multiple_choice: T.selectAll, true_false: T.trueOrFalse, gap_fill: T.fillGaps,
+                    matching: T.matchHint};
                 const hint = hints[q.type] ? ` <em>(${esc(hints[q.type])})</em>` : '';
                 html += `<div class="ai-quiz-print-q"><p class="ai-quiz-question">${i + 1}. `
                     + `${esc(this.quizQuestionText(q))}${hint}</p><ul>`;
+                if (q.type === 'matching' && q.correct) {
+                    // Every term with its right description; a wrong choice of the student below it.
+                    (q.items || []).forEach((term, k) => {
+                        const right = q.options[q.correct[k]];
+                        html += `<li class="is-correct">✓ ${esc(term)} → ${esc(right)}</li>`;
+                        if (q.answer && q.answer[k] !== q.correct[k]) {
+                            html += `<li class="is-wrong">✗ ${esc(term)} → ${esc(q.options[q.answer[k]] ?? '')}`
+                                + ` <em>(${esc(T.yourAnswer)})</em></li>`;
+                        }
+                    });
+                    html += `</ul>`;
+                    html += q.explanation ? `<p class="ai-quiz-print-note">${esc(q.explanation)}</p>` : '';
+                    html += `</div>`;
+                    return;
+                }
                 if (q.type === 'gap_fill' && q.correct) {
                     // The sentence with the right words, the student's words below.
                     const fill = (words) => q.question.replace(/\{(\d)\}/g, (_, n) => q.options[words[n - 1]] ?? '___');
@@ -3512,13 +3604,18 @@ scale = 2;
                 + '|((?:true|richtig|wahr|верно|правда|так|правильно)\\s*(?:/|-|\\s(?:or|oder|или|чи|або)\\s)\\s*'
                 + '(?:false|falsch|неверно|ложь|неправда|ні|неправильно))'
                 // "Lückentext", "mit Lücken", "fill in the gaps", "gap fill", "с пропусками"
-                + '|(lücken(?:text)?\\p{L}*|fill[\\s-]?in[\\s-]?the[\\s-]?(?:gaps?|blanks?)|gap[\\s-]?fill(?:ing)?'
-                + '|cloze|пропуск\\p{L}*))'
+                + '|(lücken(?:text(?:e|en)?)?|fill[\\s-]?in[\\s-]?the[\\s-]?(?:gaps?|blanks?)|gap[\\s-]?fill(?:ing)?'
+                + '|cloze|пропуск\\p{L}*)'
+                // "Zuordnung", "zum Zuordnen", "matching", "на сопоставление", "на зіставлення"
+                + '|(zuordnung(?:s|en)?(?:aufgabe[n]?)?|zuordnen|matching'
+                + '|(?:на\\s+)?сопоставлени\\p{L}*|(?:на\\s+)?зіставлен\\p{L}*))'
                 + '(?:[\\s-]+(?:fragen|questions?|вопрос\\p{L}*|питан\\p{L}*))?-?',
                 'iu'
             ).exec(t);
             if (tp) {
-                types = [tp[1] ? 'multiple_choice' : tp[2] ? 'single_choice' : tp[3] ? 'true_false' : 'gap_fill'];
+                const found = ['multiple_choice', 'single_choice', 'true_false', 'gap_fill', 'matching']
+                    .find((t, k) => tp[k + 1]);
+                types = [found];
                 // Removed before the intent check: "Mach mir ein Multiple-Choice-Quiz" -> "Mach mir ein Quiz".
                 t = t.replace(tp[0], ' ').replace(/\s+/g, ' ').trim();
             }
