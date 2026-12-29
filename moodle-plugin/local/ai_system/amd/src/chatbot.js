@@ -2790,6 +2790,11 @@ scale = 2;
             trueOrFalse: 'True or false?',
             fillGaps: 'Fill in the gaps',
             matchHint: 'Match each term to its description',
+            orderHint: 'Put the steps in the right order',
+            moveUp: 'Move up',
+            moveDown: 'Move down',
+            belongsAt: (n) => `belongs at position ${n}`,
+            placedOf: (k, n) => `You placed ${k} of ${n} steps correctly.`,
             matchAll: 'Match every term first',
             choose: 'Choose…',
             matchedOf: (k, n) => `You matched ${k} of ${n} correctly.`,
@@ -2798,7 +2803,7 @@ scale = 2;
             foundOf: (k, n) => `You found ${k} of ${n} right options.`,
             missed: 'right, not chosen',
             typeNames: {single_choice: 'single choice', multiple_choice: 'multiple choice', true_false: 'true/false',
-                gap_fill: 'gap fill', matching: 'matching'},
+                gap_fill: 'gap fill', matching: 'matching', ordering: 'order'},
             checkFailed: 'Your answer couldn\'t be checked. Try again.',
             scoreOf: (k, n) => `${k} of ${n}`,
             scoreLabel: 'correct',
@@ -3015,6 +3020,42 @@ scale = 2;
             return `<div class="ai-quiz-match">${rows}</div>`;
         },
 
+        /**
+         * Ordering: the steps as a numbered list with up / down arrows. After
+         * checking: green / red rows, with the right position next to a wrong one.
+         *
+         * @param {Object} q Question
+         * @param {Object} view Quiz view state
+         * @returns {string} HTML
+         */
+        quizOrderingHtml(q, view) {
+            const T = this.QUIZ_TEXT;
+            const esc = (t) => this.escapeHtml(t);
+            const answered = Array.isArray(q.answer);
+            const order = answered ? q.answer : (view.selected || []);
+            const rows = order.map((step, k) => {
+                let cls = '';
+                let extra = '';
+                if (answered) {
+                    const right = (q.correct || [])[k] === step;
+                    cls = right ? ' is-correct' : ' is-wrong';
+                    if (!right && (q.correct || []).includes(step)) {
+                        extra = `<span class="ai-quiz-order-note">${esc(T.belongsAt(q.correct.indexOf(step) + 1))}</span>`;
+                    }
+                } else {
+                    extra = `<span class="ai-quiz-order-btns">`
+                        + `<button type="button" data-move="-1" data-pos="${k}" aria-label="${esc(T.moveUp)}"`
+                        + `${k === 0 ? ' disabled' : ''}><i class="fa fa-chevron-up" aria-hidden="true"></i></button>`
+                        + `<button type="button" data-move="1" data-pos="${k}" aria-label="${esc(T.moveDown)}"`
+                        + `${k === order.length - 1 ? ' disabled' : ''}><i class="fa fa-chevron-down" aria-hidden="true"></i>`
+                        + `</button></span>`;
+                }
+                return `<li class="ai-quiz-order-row${cls}"><span class="ai-quiz-order-pos">${k + 1}</span>`
+                    + `<span class="ai-quiz-order-text">${esc(q.options[step] ?? '')}</span>${extra}</li>`;
+            }).join('');
+            return `<ol class="ai-quiz-order">${rows}</ol>`;
+        },
+
         quizQuestionEl(view) {
             const T = this.QUIZ_TEXT;
             const esc = (t) => this.escapeHtml(t);
@@ -3024,6 +3065,11 @@ scale = 2;
             const trueFalse = q.type === 'true_false';
             const gapFill = q.type === 'gap_fill';
             const matching = q.type === 'matching';
+            const ordering = q.type === 'ordering';
+            if (ordering && !answered && !view.selected) {
+                // Start with the steps as shown (shuffled by the backend).
+                view.selected = q.options.map((_, i) => i);
+            }
             const selected = view.selected || [];
             const el = document.createElement('div');
 
@@ -3100,10 +3146,14 @@ scale = 2;
             if (matching) {
                 body = this.quizMatchingHtml(q, view);
             }
+            if (ordering) {
+                body = this.quizOrderingHtml(q, view);
+            }
 
             el.innerHTML = questionHtml
                 + (multiple ? `<p class="ai-quiz-hint">${esc(T.selectAll)}</p>` : '')
                 + (matching ? `<p class="ai-quiz-hint">${esc(T.matchHint)}</p>` : '')
+                + (ordering ? `<p class="ai-quiz-hint">${esc(T.orderHint)}</p>` : '')
                 + (gapFill ? `<p class="ai-quiz-hint">${esc(T.fillGaps)}</p>` : '')
                 + (trueFalse ? `<p class="ai-quiz-hint">${esc(T.trueOrFalse)}</p>` : '')
                 + body
@@ -3117,6 +3167,10 @@ scale = 2;
                 let found = multiple && !q.is_correct
                     ? ' ' + T.foundOf(q.answer.filter(i => (q.correct || []).includes(i)).length, (q.correct || []).length)
                     : '';
+                if (ordering && !q.is_correct) {
+                    found = ' ' + T.placedOf(q.answer.filter((o, k) => o === (q.correct || [])[k]).length,
+                        (q.correct || []).length);
+                }
                 if (matching && !q.is_correct) {
                     found = ' ' + T.matchedOf(q.answer.filter((o, k) => o === (q.correct || [])[k]).length,
                         (q.correct || []).length);
@@ -3172,12 +3226,24 @@ scale = 2;
             const view = card.quizView;
             const option = e.target.closest('.ai-quiz-option');
             const word = e.target.closest('.ai-quiz-word');
+            const move = e.target.closest('[data-move]');
             const gap = e.target.closest('.ai-quiz-gap');
             const step = e.target.closest('[data-step]');
             const nav = e.target.closest('[data-nav]');
             const action = e.target.closest('[data-action]')?.dataset.action;
 
-            if ((word || gap) && !(word || gap).disabled && !view.busy) {
+            if (move && !move.disabled && !view.busy) {
+                // Ordering: swap the step with its neighbour.
+                const k = Number(move.dataset.pos);
+                const to = k + Number(move.dataset.move);
+                const order = [...(view.selected || [])];
+                if (to >= 0 && to < order.length) {
+                    [order[k], order[to]] = [order[to], order[k]];
+                    view.selected = order;
+                }
+                view.error = '';
+                this.drawQuiz(card);
+            } else if ((word || gap) && !(word || gap).disabled && !view.busy) {
                 this.onQuizGapClick(view, word, gap);
                 view.error = '';
                 this.drawQuiz(card);
@@ -3305,7 +3371,7 @@ scale = 2;
                         message_id: view.messageId,
                         question_index: view.current,
                         // Gap fill / matching: one option per gap / term, in order; choice types: any order.
-                        answer: ['gap_fill', 'matching'].includes(q.type) ? [...view.selected]
+                        answer: ['gap_fill', 'matching', 'ordering'].includes(q.type) ? [...view.selected]
                             : [...view.selected].sort((a, b) => a - b),
                     }
                 }])[0];
@@ -3416,10 +3482,22 @@ scale = 2;
                 + `<span class="ai-quiz-count">${answered ? esc(T.scoreOf(score, total) + ' ' + T.scoreLabel) : ''}</span></div>`;
             quiz.questions.forEach((q, i) => {
                 const hints = {multiple_choice: T.selectAll, true_false: T.trueOrFalse, gap_fill: T.fillGaps,
-                    matching: T.matchHint};
+                    matching: T.matchHint, ordering: T.orderHint};
                 const hint = hints[q.type] ? ` <em>(${esc(hints[q.type])})</em>` : '';
                 html += `<div class="ai-quiz-print-q"><p class="ai-quiz-question">${i + 1}. `
                     + `${esc(this.quizQuestionText(q))}${hint}</p><ul>`;
+                if (q.type === 'ordering' && q.correct) {
+                    // The right order, and the student's order below it when wrong.
+                    const steps = (order) => order.map(o => q.options[o] ?? '').join(' → ');
+                    html += `<li class="is-correct">✓ ${esc(steps(q.correct))}</li>`;
+                    if (q.answer && !q.is_correct) {
+                        html += `<li class="is-wrong">✗ ${esc(steps(q.answer))} <em>(${esc(T.yourAnswer)})</em></li>`;
+                    }
+                    html += `</ul>`;
+                    html += q.explanation ? `<p class="ai-quiz-print-note">${esc(q.explanation)}</p>` : '';
+                    html += `</div>`;
+                    return;
+                }
                 if (q.type === 'matching' && q.correct) {
                     // Every term with its right description; a wrong choice of the student below it.
                     (q.items || []).forEach((term, k) => {
@@ -3608,12 +3686,15 @@ scale = 2;
                 + '|cloze|пропуск\\p{L}*)'
                 // "Zuordnung", "zum Zuordnen", "matching", "на сопоставление", "на зіставлення"
                 + '|(zuordnung(?:s|en)?(?:aufgabe[n]?)?|zuordnen|matching'
-                + '|(?:на\\s+)?сопоставлени\\p{L}*|(?:на\\s+)?зіставлен\\p{L}*))'
+                + '|(?:на\\s+)?сопоставлени\\p{L}*|(?:на\\s+)?зіставлен\\p{L}*)'
+                // "Reihenfolge", "ordering", "sequence", "на порядок", "на последовательность", "на послідовність"
+                + '|(reihenfolge(?:n)?|ordering|sequence|(?:на\\s+)?порядок|(?:на\\s+)?последовательност\\p{L}*'
+                + '|(?:на\\s+)?послідовн\\p{L}*))'
                 + '(?:[\\s-]+(?:fragen|questions?|вопрос\\p{L}*|питан\\p{L}*))?-?',
                 'iu'
             ).exec(t);
             if (tp) {
-                const found = ['multiple_choice', 'single_choice', 'true_false', 'gap_fill', 'matching']
+                const found = ['multiple_choice', 'single_choice', 'true_false', 'gap_fill', 'matching', 'ordering']
                     .find((t, k) => tp[k + 1]);
                 types = [found];
                 // Removed before the intent check: "Mach mir ein Multiple-Choice-Quiz" -> "Mach mir ein Quiz".

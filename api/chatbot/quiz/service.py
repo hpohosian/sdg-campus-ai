@@ -31,6 +31,7 @@ from chatbot.quiz.schemas import (
     check_answer,
     fill_gaps,
     match_pairs,
+    order_text,
     normalise_types,
     shuffle_options,
 )
@@ -142,6 +143,8 @@ def text_for_llm(message, answers: list | None = None) -> str:
                         f"{fill_gaps(q, q.correct)}")
             elif q.type == "matching":
                 line = f"{i + 1}. (matching) {q.question} — right: {match_pairs(q, q.correct)}"
+            elif q.type == "ordering":
+                line = f"{i + 1}. (put in order) {q.question} — right order: {order_text(q, q.correct)}"
             else:
                 line = f"{i + 1}. {q.question} — right answer: {right}"
             answer = by_index.get(i)
@@ -151,6 +154,8 @@ def text_for_llm(message, answers: list | None = None) -> str:
                     chosen = fill_gaps(q, given)
                 elif q.type == "matching":
                     chosen = match_pairs(q, given)
+                elif q.type == "ordering":
+                    chosen = order_text(q, given)
                 else:
                     chosen = "; ".join(q.options[c] for c in given if 0 <= c < len(q.options))
                 line += f" — student answered: {chosen} ({'right' if answer.is_correct else 'WRONG'})"
@@ -352,7 +357,7 @@ class QuizService:
             # One word per gap / one description per item, in order.
             answer = [int(a) for a in answer]
             if len(answer) != len(question.correct) or len(set(answer)) != len(answer):
-                raise QuizError("bad_answer", "Fill every gap / match every item, each option once")
+                raise QuizError("bad_answer", "Fill every gap / match every item / order every step, each option once")
         else:
             answer = sorted({int(a) for a in answer})
         if not answer or any(a < 0 or a >= len(question.options) for a in answer):

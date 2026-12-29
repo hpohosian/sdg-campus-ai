@@ -63,7 +63,7 @@ class CreateQuizRequest(BaseModel):
     topic: str | None = Field(default=None, max_length=300)
     # Language of the UI; empty = chat language / language of the chat.
     language: str | None = Field(default=None, max_length=5)
-    # Question types ("single_choice", "multiple_choice", "true_false", "gap_fill", "matching"); empty = "Mixed".
+    # Question types ("single_choice", "multiple_choice", "true_false", "gap_fill", "matching", "ordering"); empty = "Mixed".
     types: list[str] | None = Field(default=None, max_length=10)
 
 

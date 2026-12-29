@@ -35,6 +35,9 @@ of "correct" matters, and an answer is [word for {1}, word for {2}]).
 Matching ("type": "matching"): "items" are the terms on the left (3-4),
 "options" the descriptions to choose from (one per item, plus at most one
 that fits none), "correct" the right option for each item IN ITEM ORDER.
+Ordering ("type": "ordering"): "options" are the steps in the (shuffled)
+order shown, "correct" the steps in the right order (a permutation of all
+options); an answer is the student's order.
 "type" tells the frontend how to draw a question. Quizzes stored before multiple
 choice existed have no other type and stay valid.
 """
@@ -55,11 +58,14 @@ QuizScope = Literal["chat", "course"]
 
 # Question types the generator can write. The student picks some of them
 # when creating a quiz, or none = "Mixed" (all of them, mixed).
-QuestionType = Literal["single_choice", "multiple_choice", "true_false", "gap_fill", "matching"]
-QUESTION_TYPES: tuple[str, ...] = ("single_choice", "multiple_choice", "true_false", "gap_fill", "matching")
+QuestionType = Literal["single_choice", "multiple_choice", "true_false", "gap_fill", "matching", "ordering"]
+QUESTION_TYPES: tuple[str, ...] = ("single_choice", "multiple_choice", "true_false", "gap_fill", "matching", "ordering")
 
-# Types whose answer is one option per gap / item, in order (not a set).
-ORDERED_TYPES = ("gap_fill", "matching")
+# Types whose answer is a sequence (one option per gap / item / position), not a set.
+ORDERED_TYPES = ("gap_fill", "matching", "ordering")
+
+# Ordering: how many steps.
+ORDERING_STEPS = (3, 6)
 
 # Matching: 3-4 pairs; the options may have one extra description that
 # fits no item, so the last pair is not found just by elimination.
@@ -168,6 +174,11 @@ class QuizQuestion(BaseModel):
                 raise ValueError(f"matching needs {n} or {n + MATCHING_MAX_EXTRA} options, got {len(self.options)}")
         elif self.items:
             raise ValueError("only matching questions have items")
+        if self.type == "ordering":
+            if not ORDERING_STEPS[0] <= len(self.options) <= ORDERING_STEPS[1]:
+                raise ValueError(f"ordering needs {ORDERING_STEPS[0]}-{ORDERING_STEPS[1]} steps")
+            if sorted(self.correct) != list(range(len(self.options))):
+                raise ValueError("ordering: 'correct' must list every step exactly once")
         if self.type == "multiple_choice":
             if len(self.options) not in MULTIPLE_OPTIONS:
                 raise ValueError(f"multiple_choice needs {' or '.join(map(str, MULTIPLE_OPTIONS))} options")
@@ -225,6 +236,9 @@ def shuffle_options(question: QuizQuestion) -> QuizQuestion:
         return question
     order = list(range(len(question.options)))
     random.shuffle(order)
+    # Ordering: never show the steps already in the right order.
+    while question.type == "ordering" and order == list(question.correct):
+        random.shuffle(order)
     correct = [order.index(c) for c in question.correct]
     return question.model_copy(update={
         "options": [question.options[i] for i in order],
@@ -238,6 +252,11 @@ def fill_gaps(question: QuizQuestion, words: list[int]) -> str:
         i = int(m.group(1)) - 1
         return question.options[words[i]] if i < len(words) and 0 <= words[i] < len(question.options) else "___"
     return GAP_MARK.sub(word, question.question)
+
+
+def order_text(question: QuizQuestion, chosen: list[int]) -> str:
+    """Ordering: "step → step → step"."""
+    return " → ".join(question.options[c] for c in chosen if 0 <= c < len(question.options))
 
 
 def match_pairs(question: QuizQuestion, chosen: list[int]) -> str:

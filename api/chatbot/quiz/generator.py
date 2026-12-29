@@ -63,7 +63,9 @@ MIN_BLOCK_CHARS = 200         # too short to ask something sensible about
 # All three types: 5 -> 2 single, 2 multiple, 1 true/false; 10 -> 5, 3, 2.
 # All four types: 5 -> 2 single, 1 multiple, 1 true/false, 1 gap fill; 10 -> 3, 3, 2, 2.
 # All five types: 5 -> one of each; 10 -> 3 single, 2 multiple, 2 true/false, 2 gap fill, 1 matching.
-TYPE_WEIGHTS = {"single_choice": 1.0, "multiple_choice": 0.75, "true_false": 0.5, "gap_fill": 0.6, "matching": 0.5}
+# Ordering needs a sequence in the material, so it is rare: from 10 questions on.
+TYPE_WEIGHTS = {"single_choice": 1.0, "multiple_choice": 0.75, "true_false": 0.5, "gap_fill": 0.6, "matching": 0.5,
+                "ordering": 0.3}
 
 # "laut Block 2", "(Block 3)", "according to block 1", "в блоке 2", "согласно блоку 4" ...
 # The model sometimes cites our internal block numbers; the student has no
@@ -128,6 +130,13 @@ TYPE_RULES = {
         "number), so grammar does not give the answer away. A right word must not appear anywhere else in the "
         'sentence. No "options", no "correct".'
     ),
+    "ordering": (
+        '- "ordering": "question" is a short instruction ("Put the phases of ... in the right order."). "steps": 4 or '
+        "5 steps IN THE RIGHT ORDER, taken from a block that states this order explicitly (phases, steps of a "
+        "process, a chronology). Each step is short (max. 10 words) and does not give its position away: no "
+        'numbers, no "first", "then", "finally", "Phase 1". Never invent an order the block does not state. '
+        'No "options", no "correct".'
+    ),
     "matching": (
         '- "matching": "question" is a short instruction ("Match the methods to their goals."). "pairs": 3 or 4 '
         "pairs [term, description] from ONE block: the terms are of the same kind (methods, phases, actors, "
@@ -145,6 +154,8 @@ TYPE_RULES = {
 }
 
 TYPE_EXAMPLES = {
+    "ordering": ('{"type": "ordering", "question": "...", "steps": ["...", "...", "...", "..."], '
+                 '"explanation": "...", "block": 6}'),
     "matching": ('{"type": "matching", "question": "...", "pairs": [["...", "..."], ["...", "..."], ["...", "..."]], '
                  '"extra": "...", "explanation": "...", "block": 5}'),
     "gap_fill": ('{"type": "gap_fill", "question": "... {1} ... {2} ...", "answers": ["...", "..."], '
@@ -442,6 +453,10 @@ class QuizGenerator:
                     answers = [str(a) for a in item.get("answers") or []]
                     distractors = [str(d) for d in item.get("distractors") or []]
                     item = {**item, "options": answers + distractors, "correct": list(range(len(answers)))}
+                elif qtype == "ordering":
+                    # {"steps": [... in the right order]} -> options + correct order (shuffled below).
+                    steps = [str(x) for x in item.get("steps") or []]
+                    item = {**item, "options": steps, "correct": list(range(len(steps)))}
                 elif qtype == "matching":
                     # {"pairs": [[term, description], ...], "extra": "..."} -> items + options.
                     pairs = [p for p in item.get("pairs") or [] if isinstance(p, (list, tuple)) and len(p) == 2]
