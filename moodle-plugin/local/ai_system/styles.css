@@ -1646,6 +1646,26 @@ body.pagelayout-embedded.ai-chatbot-page .ai-chatbot-layout {
 .ai-quiz-options--tf { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .ai-quiz-options--tf .ai-quiz-option { justify-content: center; }
 .ai-quiz-options--tf .ai-quiz-option-text { flex: 0 1 auto; }
+/* Gap fill: sentence with gap buttons, word bank below */
+.ai-message-content .ai-quiz-gap-sentence { line-height: 2.2; }
+.ai-quiz-gap {
+    display: inline-block; min-width: 90px; margin: 0 3px; padding: 1px 10px; vertical-align: baseline;
+    font: inherit; line-height: 1.5; color: var(--ai-text-primary); background: transparent;
+    border: 0; border-bottom: 2px solid var(--ai-text-muted); border-radius: 0; cursor: pointer;
+}
+.ai-quiz-gap.is-filled { background: var(--ai-accent-bg); border-radius: 6px 6px 0 0; }
+.ai-quiz-gap.is-active { border-bottom-color: var(--ai-link); }
+.ai-quiz-gap.is-correct { border-bottom-color: var(--ai-success-text); color: var(--ai-success-text); cursor: default; }
+.ai-quiz-gap.is-wrong { border-bottom-color: var(--ai-danger-text); color: var(--ai-danger-text); text-decoration: line-through; cursor: default; }
+.ai-quiz-gap-right { margin-right: 3px; font-weight: 500; color: var(--ai-success-text); }
+.ai-quiz-gap-right::before { content: "→ "; }
+.ai-quiz-words { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 4px; }
+.ai-quiz-word {
+    padding: 6px 14px; font: inherit; font-size: 14px; color: var(--ai-text-primary); cursor: pointer;
+    background: var(--ai-bg-0); border: 1px solid var(--ai-border-strong); border-radius: 999px;
+}
+.ai-quiz-word:hover:not(:disabled) { border-color: var(--ai-text-muted); }
+.ai-quiz-word.is-used { opacity: .35; cursor: default; }
 .ai-quiz-option-note { display: block; font-size: 12px; color: var(--ai-success-text); margin-top: 2px; }
 
 .ai-quiz-error { font-size: 13px; color: var(--ai-danger-text); min-height: 0; }

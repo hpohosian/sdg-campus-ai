@@ -51,6 +51,7 @@ from eval.run_eval import RESULTS_DIR, load_env_file, with_retry
 JUDGE_PROMPT = """You check a multiple-choice quiz question that was written from a piece of course material.
 
 You get the MATERIAL and the QUESTION with its options (A, B, ...). Any number of options may be right. You are NOT told which option is meant to be right.
+If the question is a sentence with gaps {1}, {2}: give the letters of the words that fill the gaps, IN GAP ORDER (first the letter for {1}).
 If the question is a statement with the options true / false (e.g. "Richtig" / "Falsch"), pick the option that matches the material: "false" also when the statement changes a detail of the material (another number, actor, place).
 
 1. Decide from the MATERIAL alone which option(s) are correct. Use only the material, no outside knowledge.
@@ -63,11 +64,17 @@ Answer with JSON only:
 
 GUESS_PROMPT = """You get a quiz question about a university course, WITHOUT the course material.
 
-Pick the option(s) you think are meant to be right, using only the wording of the options and general knowledge. Any number of options may be right. Always pick at least one.
+Pick the option(s) you think are meant to be right, using only the wording of the options and general knowledge. Any number of options may be right. Always pick at least one. For a sentence with gaps {1}, {2}: give one letter per gap, in gap order.
 
 Answer with JSON only: {"correct": ["B"]}"""
 
-LETTERS = "ABCDE"
+LETTERS = "ABCDEF"
+
+
+def _letters(values, ordered: bool = False) -> list[str]:
+    """["b", "A "] -> ["A", "B"]; gap fill keeps the order (one letter per gap)."""
+    letters = [str(x).strip().upper()[:1] for x in values if str(x).strip()]
+    return list(dict.fromkeys(letters)) if ordered else sorted(set(letters))
 _BLOCK_WORD = re.compile(r"\b(?:block|блок[а-яё]*)\s*\d+", re.IGNORECASE)
 
 
@@ -88,7 +95,7 @@ async def main() -> None:
     p.add_argument("--concurrency", type=int, default=3)
     p.add_argument("--label", default="")
     p.add_argument("--types", nargs="*", default=None,
-                   help="single_choice multiple_choice true_false (default: Mixed)")
+                   help="single_choice multiple_choice true_false gap_fill (default: Mixed)")
     args = p.parse_args()
 
     load_env_file()
@@ -148,7 +155,7 @@ async def main() -> None:
             )
         try:
             data = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip()))
-            return sorted({str(x).strip().upper()[:1] for x in data.get("correct", []) if str(x).strip()})
+            return _letters(data.get("correct", []), ordered=question.type == "gap_fill")
         except (json.JSONDecodeError, AttributeError):
             return []
 
@@ -175,7 +182,7 @@ async def main() -> None:
             seen = set()
             for i, (q, v, g) in enumerate(zip(quiz.questions, verdicts, guesses), 1):
                 marked = [LETTERS[c] for c in q.correct]
-                judged = sorted({str(x).strip().upper()[:1] for x in v.get("correct", []) if str(x).strip()})
+                judged = _letters(v.get("correct", []), ordered=q.type == "gap_fill")
                 problems = []
                 if v.get("error"):
                     problems.append(v["error"])
@@ -223,6 +230,7 @@ async def main() -> None:
     singles = [r for r in questions if r["type"] == "single_choice"]
     multiples = [r for r in questions if r["type"] == "multiple_choice"]
     true_false = [r for r in questions if r["type"] == "true_false"]
+    gap_fill = [r for r in questions if r["type"] == "gap_fill"]
     wrong_key = sum(1 for r in questions if any(p.startswith("WRONG KEY") for p in r["problems"]))
     ambiguous = sum(1 for r in questions if any(p.startswith("ambiguous") for p in r["problems"]))
     unsupported = sum(1 for r in questions if "no option follows from the material" in r["problems"])
@@ -235,17 +243,18 @@ async def main() -> None:
           f"model={settings.QUIZ_MODEL or settings.MISTRAL_MODEL}  judge={judge_model}")
     print("=" * 72)
     print(f"Questions      : {len(questions)} ({len(singles)} single, {len(multiples)} multiple, "
-          f"{len(true_false)} true/false)   "
+          f"{len(true_false)} true/false, {len(gap_fill)} gap fill)   "
           f"(quizzes failed: {len(failed)})")
     print(f"Key correct    : {key_ok}/{len(questions)} ({100 * key_ok / total:.0f}%)  "
           f"| wrong key {wrong_key} | ambiguous {ambiguous} | not in material {unsupported}")
-    for name, group in (("single choice", singles), ("multiple choice", multiples), ("true/false", true_false)):
+    for name, group in (("single choice", singles), ("multiple choice", multiples), ("true/false", true_false),
+                        ("gap fill", gap_fill)):
         if group:
             good = sum(1 for r in group if r["judge_correct"] == r["marked"])
             print(f"  {name:<15}: {good}/{len(group)} key correct")
     print(f"About subject  : {len(questions) - off_subject}/{len(questions)}")
     for name, group, chance in (("single choice", singles, "~25%"), ("multiple choice", multiples, "~5%"),
-                                ("true/false", true_false, "~50%")):
+                                ("true/false", true_false, "~50%"), ("gap fill", gap_fill, "~5-25%")):
         if group:
             n_guess = sum(1 for r in group if r["guessable"])
             print(f"Guessable      : {name}: {n_guess}/{len(group)} ({100 * n_guess / len(group):.0f}%, "
@@ -283,7 +292,8 @@ async def main() -> None:
     (out / "results.json").write_text(json.dumps({
         "config": {**vars(args), "model": settings.QUIZ_MODEL or settings.MISTRAL_MODEL, "judge": judge_model},
         "summary": {"questions": len(questions), "single_choice": len(singles),
-                    "multiple_choice": len(multiples), "true_false": len(true_false), "key_correct": key_ok, "wrong_key": wrong_key,
+                    "multiple_choice": len(multiples), "true_false": len(true_false),
+                    "gap_fill": len(gap_fill), "key_correct": key_ok, "wrong_key": wrong_key,
                     "ambiguous": ambiguous, "not_in_material": unsupported, "off_subject": off_subject,
                     "correct_is_longest": longest, "failed_quizzes": len(failed),
                     "guessable": sum(1 for r in questions if r["guessable"])},

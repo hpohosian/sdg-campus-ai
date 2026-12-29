@@ -28,11 +28,15 @@ LLM output, so a broken or incomplete quiz never reaches the student.
 ("type": "multiple_choice", 5 options, 2-3 right, "select all that apply")
 several. True/false ("type": "true_false") is a statement in "question"
 with the options ["Richtig", "Falsch"] (in the quiz language), correct [0]
-or [1]. Later types (gap text, free text) add their own fields; "type"
-tells the frontend how to draw a question. Quizzes stored before multiple
+or [1]. Gap fill ("type": "gap_fill") is a sentence with gaps {1}, {2}
+in "question"; "options" is the word bank (right words + wrong ones) and
+"correct" lists the right word for each gap IN GAP ORDER (so here the order
+of "correct" matters, and an answer is [word for {1}, word for {2}]).
+"type" tells the frontend how to draw a question. Quizzes stored before multiple
 choice existed have no other type and stay valid.
 """
 
+import random
 import re
 from typing import Literal
 
@@ -48,8 +52,14 @@ QuizScope = Literal["chat", "course"]
 
 # Question types the generator can write. The student picks some of them
 # when creating a quiz, or none = "Mixed" (all of them, mixed).
-QuestionType = Literal["single_choice", "multiple_choice", "true_false"]
-QUESTION_TYPES: tuple[str, ...] = ("single_choice", "multiple_choice", "true_false")
+QuestionType = Literal["single_choice", "multiple_choice", "true_false", "gap_fill"]
+QUESTION_TYPES: tuple[str, ...] = ("single_choice", "multiple_choice", "true_false", "gap_fill")
+
+# Gap fill: gaps are written {1}, {2} in the sentence; 1-3 gaps, and the
+# word bank has 2-4 wrong words more than there are gaps (at most 6 words).
+GAP_MARK = re.compile(r"\{(\d)\}")
+MAX_GAPS = 3
+GAP_MIN_DISTRACTORS = 2
 
 # True/false: the statement is "question", the two options are always
 # "true" and "false" in the quiz language (index 0 = true, 1 = false), so
@@ -116,6 +126,20 @@ class QuizQuestion(BaseModel):
             raise ValueError(f"{self.type} needs exactly one correct option")
         if self.type == "true_false" and len(self.options) != 2:
             raise ValueError("true_false needs exactly 2 options (true, false)")
+        if self.type == "gap_fill":
+            gaps = GAP_MARK.findall(self.question)
+            if not 1 <= len(gaps) <= MAX_GAPS:
+                raise ValueError(f"gap_fill needs 1-{MAX_GAPS} gaps, found {len(gaps)}")
+            if gaps != [str(i + 1) for i in range(len(gaps))]:
+                raise ValueError(f"gaps must be {{1}}, {{2}} ... in order, each once: {gaps}")
+            if len(self.correct) != len(gaps):
+                raise ValueError(f"{len(gaps)} gaps but {len(self.correct)} right words")
+            if len(self.options) < len(gaps) + GAP_MIN_DISTRACTORS:
+                raise ValueError(f"word bank needs at least {GAP_MIN_DISTRACTORS} wrong words")
+            text = GAP_MARK.sub(" ", self.question).casefold()
+            for c in self.correct:
+                if re.search(r"(?<!\w)" + re.escape(self.options[c].casefold()) + r"(?!\w)", text):
+                    raise ValueError(f"right word {self.options[c]!r} is already in the sentence")
         if self.type == "multiple_choice":
             if len(self.options) not in MULTIPLE_OPTIONS:
                 raise ValueError(f"multiple_choice needs {' or '.join(map(str, MULTIPLE_OPTIONS))} options")
@@ -153,11 +177,37 @@ class Quiz(BaseModel):
 
 def check_answer(question: QuizQuestion, answer: list[int]) -> bool:
     """
-    Is the student's answer right? (Order does not matter.)
-    Multiple choice counts only when it is complete: all right options
-    chosen and no wrong one.
+    Is the student's answer right? Choice types: order does not matter, and
+    multiple choice counts only when it is complete (all right options, no
+    wrong one). Gap fill: every gap has its right word (order matters).
     """
+    if question.type == "gap_fill":
+        return list(answer) == list(question.correct)
     return sorted(set(answer)) == sorted(question.correct)
+
+
+def shuffle_options(question: QuizQuestion) -> QuizQuestion:
+    """
+    Random option order (LLMs put the right answer first far too often).
+    True/false keeps "true, false"; gap fill keeps "correct" in gap order.
+    """
+    if question.type == "true_false":
+        return question
+    order = list(range(len(question.options)))
+    random.shuffle(order)
+    correct = [order.index(c) for c in question.correct]
+    return question.model_copy(update={
+        "options": [question.options[i] for i in order],
+        "correct": correct if question.type == "gap_fill" else sorted(correct),
+    })
+
+
+def fill_gaps(question: QuizQuestion, words: list[int]) -> str:
+    """The gap-fill sentence with the given words (indexes) in its gaps."""
+    def word(m):
+        i = int(m.group(1)) - 1
+        return question.options[words[i]] if i < len(words) and 0 <= words[i] < len(question.options) else "___"
+    return GAP_MARK.sub(word, question.question)
 
 
 def normalise_types(types: list[str] | None) -> list[str]:

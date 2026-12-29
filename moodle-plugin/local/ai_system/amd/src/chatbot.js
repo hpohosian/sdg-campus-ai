@@ -2788,9 +2788,13 @@ scale = 2;
             chooseFirst: 'Choose an answer first',
             selectAll: 'Select all that apply',
             trueOrFalse: 'True or false?',
+            fillGaps: 'Fill in the gaps',
+            fillAll: 'Fill every gap first',
+            gapsOf: (k, n) => `You filled ${k} of ${n} gaps correctly.`,
             foundOf: (k, n) => `You found ${k} of ${n} right options.`,
             missed: 'right, not chosen',
-            typeNames: {single_choice: 'single choice', multiple_choice: 'multiple choice', true_false: 'true/false'},
+            typeNames: {single_choice: 'single choice', multiple_choice: 'multiple choice', true_false: 'true/false',
+                gap_fill: 'gap fill'},
             checkFailed: 'Your answer couldn\'t be checked. Try again.',
             scoreOf: (k, n) => `${k} of ${n}`,
             scoreLabel: 'correct',
@@ -2882,6 +2886,7 @@ scale = 2;
                 messageId,
                 current: firstOpen === -1 ? 'summary' : firstOpen,
                 selected: null,
+                activeGap: 0,       // gap fill: the gap the next word goes into
                 busy: false,
                 error: '',
             };
@@ -2920,6 +2925,51 @@ scale = 2;
             }
         },
 
+        /**
+         * The question as plain text: gaps {1}, {2} become "___" (summary, PDF, "explain mistakes").
+         *
+         * @param {Object} q Question
+         * @returns {string}
+         */
+        quizQuestionText(q) {
+            return q.type === 'gap_fill' ? q.question.replace(/\{\d\}/g, '___') : q.question;
+        },
+
+        /**
+         * Gap fill: the sentence with a button for every gap (the chosen word, or
+         * empty), and after checking green / red gaps with the right word next to a wrong one.
+         *
+         * @param {Object} q Question
+         * @param {Object} view Quiz view state
+         * @returns {string} HTML
+         */
+        quizGapSentenceHtml(q, view) {
+            const esc = (t) => this.escapeHtml(t);
+            const answered = Array.isArray(q.answer);
+            const chosen = answered ? q.answer : (view.selected || []);
+            return q.question.split(/(\{\d\})/).map(part => {
+                const m = /^\{(\d)\}$/.exec(part);
+                if (!m) {
+                    return esc(part);
+                }
+                const g = Number(m[1]) - 1;
+                const word = Number.isInteger(chosen[g]) ? q.options[chosen[g]] : '';
+                let cls = '';
+                let fix = '';
+                if (answered) {
+                    const right = (q.correct || [])[g];
+                    cls = chosen[g] === right ? ' is-correct' : ' is-wrong';
+                    if (chosen[g] !== right && q.options[right] !== undefined) {
+                        fix = `<span class="ai-quiz-gap-right">${esc(q.options[right])}</span>`;
+                    }
+                } else if (view.activeGap === g) {
+                    cls = ' is-active';
+                }
+                return `<button type="button" class="ai-quiz-gap${cls}${word ? ' is-filled' : ''}" data-gap="${g}"`
+                    + `${answered ? ' disabled' : ''} aria-label="${g + 1}">${word ? esc(word) : '&nbsp;'}</button>${fix}`;
+            }).join('');
+        },
+
         quizQuestionEl(view) {
             const T = this.QUIZ_TEXT;
             const esc = (t) => this.escapeHtml(t);
@@ -2927,6 +2977,7 @@ scale = 2;
             const answered = Array.isArray(q.answer);
             const multiple = q.type === 'multiple_choice';
             const trueFalse = q.type === 'true_false';
+            const gapFill = q.type === 'gap_fill';
             const selected = view.selected || [];
             const el = document.createElement('div');
 
@@ -2987,11 +3038,24 @@ scale = 2;
                     + `${esc(T.forward)}<i class="fa fa-chevron-right" aria-hidden="true"></i></button>`;
             }
 
-            el.innerHTML = `<p class="ai-quiz-question">${esc(q.question)}</p>`
+            // Gap fill: the sentence with its gaps, and a word bank instead of options.
+            let body = `<div class="ai-quiz-options${trueFalse ? ' ai-quiz-options--tf' : ''}"`
+                + ` role="${multiple ? 'group' : 'radiogroup'}">${options}</div>`;
+            let questionHtml = `<p class="ai-quiz-question">${esc(q.question)}</p>`;
+            if (gapFill) {
+                questionHtml = `<p class="ai-quiz-question ai-quiz-gap-sentence">${this.quizGapSentenceHtml(q, view)}</p>`;
+                body = answered ? '' : `<div class="ai-quiz-words">` + q.options.map((w, i) => {
+                    const used = selected.includes(i);
+                    return `<button type="button" class="ai-quiz-word${used ? ' is-used' : ''}" data-word="${i}"`
+                        + `${used ? ' disabled' : ''}>${esc(w)}</button>`;
+                }).join('') + `</div>`;
+            }
+
+            el.innerHTML = questionHtml
                 + (multiple ? `<p class="ai-quiz-hint">${esc(T.selectAll)}</p>` : '')
+                + (gapFill ? `<p class="ai-quiz-hint">${esc(T.fillGaps)}</p>` : '')
                 + (trueFalse ? `<p class="ai-quiz-hint">${esc(T.trueOrFalse)}</p>` : '')
-                + `<div class="ai-quiz-options${trueFalse ? ' ai-quiz-options--tf' : ''}"`
-                + ` role="${multiple ? 'group' : 'radiogroup'}">${options}</div>`
+                + body
                 + `<div class="ai-quiz-error" role="alert">${esc(view.error)}</div>`
                 + `<div class="ai-quiz-feedback"></div>`
                 + `<div class="ai-quiz-actions"><div class="ai-quiz-nav">${nav}</div>${action}</div>`;
@@ -2999,9 +3063,14 @@ scale = 2;
             if (answered) {
                 const feedback = el.querySelector('.ai-quiz-feedback');
                 // Multiple choice, not quite right: how many of the right options were found.
-                const found = multiple && !q.is_correct
+                let found = multiple && !q.is_correct
                     ? ' ' + T.foundOf(q.answer.filter(i => (q.correct || []).includes(i)).length, (q.correct || []).length)
                     : '';
+                if (gapFill && !q.is_correct) {
+                    // Gap fill: how many gaps have their right word.
+                    found = ' ' + T.gapsOf(q.answer.filter((w, g) => w === (q.correct || [])[g]).length,
+                        (q.correct || []).length);
+                }
                 feedback.innerHTML = `<p><strong class="${q.is_correct ? 'is-correct' : 'is-wrong'}">`
                     + `${esc((q.is_correct ? T.correct : T.wrong) + found)}</strong> ${esc(q.explanation || '')}</p>`;
                 if (q.source) {
@@ -3027,7 +3096,7 @@ scale = 2;
             if (wrong.length) {
                 html += `<div class="ai-quiz-review-label">${esc(T.toReview)}</div><div class="ai-quiz-review">`
                     + wrong.map(x => `<button type="button" class="ai-quiz-review-item" data-step="${x.i}">`
-                        + `<span>${x.i + 1}.</span> ${esc(x.q.question)}</button>`).join('')
+                        + `<span>${x.i + 1}.</span> ${esc(this.quizQuestionText(x.q))}</button>`).join('')
                     + `</div>`;
             } else {
                 html += `<p class="ai-quiz-all-correct">${esc(T.allCorrect)}</p>`;
@@ -3047,11 +3116,17 @@ scale = 2;
         onQuizClick(e, card) {
             const view = card.quizView;
             const option = e.target.closest('.ai-quiz-option');
+            const word = e.target.closest('.ai-quiz-word');
+            const gap = e.target.closest('.ai-quiz-gap');
             const step = e.target.closest('[data-step]');
             const nav = e.target.closest('[data-nav]');
             const action = e.target.closest('[data-action]')?.dataset.action;
 
-            if (option && !option.disabled && !view.busy) {
+            if ((word || gap) && !(word || gap).disabled && !view.busy) {
+                this.onQuizGapClick(view, word, gap);
+                view.error = '';
+                this.drawQuiz(card);
+            } else if (option && !option.disabled && !view.busy) {
                 const i = Number(option.dataset.option);
                 if (view.quiz.questions[view.current]?.type === 'multiple_choice') {
                     // Checkboxes: click toggles the option.
@@ -3065,12 +3140,14 @@ scale = 2;
             } else if (step) {
                 view.current = Number(step.dataset.step);
                 view.selected = null;
+                view.activeGap = 0;
                 view.error = '';
                 this.drawQuiz(card);
             } else if (nav && !view.busy) {
                 const target = view.current + Number(nav.dataset.nav);
                 view.current = target >= view.quiz.questions.length ? 'summary' : Math.max(0, target);
                 view.selected = null;
+                view.activeGap = 0;
                 view.error = '';
                 this.drawQuiz(card);
             } else if (action === 'check') {
@@ -3089,10 +3166,52 @@ scale = 2;
             }
         },
 
+        /**
+         * Gap fill: a word goes into the active gap (or the first empty one); a
+         * click on a filled gap takes its word back and makes that gap active.
+         *
+         * @param {Object} view Quiz view state
+         * @param {HTMLElement|null} word Clicked word of the word bank
+         * @param {HTMLElement|null} gap Clicked gap
+         */
+        onQuizGapClick(view, word, gap) {
+            const q = view.quiz.questions[view.current];
+            const gaps = (q.question.match(/\{\d\}/g) || []).length;
+            const filled = Array.from({length: gaps}, (_, g) => (view.selected || [])[g] ?? null);
+            if (gap) {
+                const g = Number(gap.dataset.gap);
+                filled[g] = null;
+                view.activeGap = g;
+            } else {
+                let g = Number.isInteger(view.activeGap) && filled[view.activeGap] === null ? view.activeGap : null;
+                if (g === null) {
+                    g = filled.indexOf(null);
+                }
+                if (g === -1) {
+                    return;
+                }
+                filled[g] = Number(word.dataset.word);
+                // Next empty gap after this one, else the first empty one.
+                const next = filled.findIndex((w, k) => k > g && w === null);
+                view.activeGap = next !== -1 ? next : filled.indexOf(null);
+            }
+            view.selected = filled;
+        },
+
         async submitQuizAnswer(card) {
             const view = card.quizView;
             if (view.busy) {
                 return;
+            }
+            const q = view.quiz.questions[view.current];
+            if (q.type === 'gap_fill') {
+                const gaps = (q.question.match(/\{\d\}/g) || []).length;
+                const filled = (view.selected || []).filter(w => Number.isInteger(w)).length;
+                if (filled < gaps) {
+                    view.error = this.QUIZ_TEXT.fillAll;
+                    this.drawQuiz(card);
+                    return;
+                }
             }
             if (!view.selected || !view.selected.length) {
                 view.error = this.QUIZ_TEXT.chooseFirst;
@@ -3110,7 +3229,8 @@ scale = 2;
                         session_id: this.state.sessionId,
                         message_id: view.messageId,
                         question_index: view.current,
-                        answer: [...view.selected].sort((a, b) => a - b),
+                        // Gap fill: one word per gap, in gap order; choice types: any order.
+                        answer: q.type === 'gap_fill' ? [...view.selected] : [...view.selected].sort((a, b) => a - b),
                     }
                 }])[0];
                 if (res.error) {
@@ -3167,7 +3287,7 @@ scale = 2;
             })[quiz.language] || 'Please explain my mistakes in the quiz:';
             // The questions are named so the search finds the right material;
             // the chat history tells the model what was chosen and what is right.
-            const text = intro + '\n' + wrong.map(x => `${x.i + 1}. ${x.q.question}`).join('\n');
+            const text = intro + '\n' + wrong.map(x => `${x.i + 1}. ${this.quizQuestionText(x.q)}`).join('\n');
             this.sendMessageStream(text);
         },
 
@@ -3219,9 +3339,22 @@ scale = 2;
                 + `${esc([T.quiz, quiz.topic].filter(Boolean).join(' · '))}</span>`
                 + `<span class="ai-quiz-count">${answered ? esc(T.scoreOf(score, total) + ' ' + T.scoreLabel) : ''}</span></div>`;
             quiz.questions.forEach((q, i) => {
-                const hint = q.type === 'multiple_choice' ? ` <em>(${esc(T.selectAll)})</em>`
-                    : q.type === 'true_false' ? ` <em>(${esc(T.trueOrFalse)})</em>` : '';
-                html += `<div class="ai-quiz-print-q"><p class="ai-quiz-question">${i + 1}. ${esc(q.question)}${hint}</p><ul>`;
+                const hints = {multiple_choice: T.selectAll, true_false: T.trueOrFalse, gap_fill: T.fillGaps};
+                const hint = hints[q.type] ? ` <em>(${esc(hints[q.type])})</em>` : '';
+                html += `<div class="ai-quiz-print-q"><p class="ai-quiz-question">${i + 1}. `
+                    + `${esc(this.quizQuestionText(q))}${hint}</p><ul>`;
+                if (q.type === 'gap_fill' && q.correct) {
+                    // The sentence with the right words, the student's words below.
+                    const fill = (words) => q.question.replace(/\{(\d)\}/g, (_, n) => q.options[words[n - 1]] ?? '___');
+                    html += `<li class="is-correct">✓ ${esc(fill(q.correct))}</li>`;
+                    if (q.answer && !q.is_correct) {
+                        html += `<li class="is-wrong">✗ ${esc(fill(q.answer))} <em>(${esc(T.yourAnswer)})</em></li>`;
+                    }
+                    html += `</ul>`;
+                    html += q.explanation ? `<p class="ai-quiz-print-note">${esc(q.explanation)}</p>` : '';
+                    html += `</div>`;
+                    return;
+                }
                 q.options.forEach((o, k) => {
                     const right = (q.correct || []).includes(k);
                     const chosen = (q.answer || []).includes(k);
@@ -3377,12 +3510,15 @@ scale = 2;
                 + '|(?:одн\\p{L}*)\\s+правильн\\p{L}*\\s+(?:ответ|вариант|відповід|варіант)\\p{L}*)'
                 // "true/false", "richtig oder falsch", "wahr/falsch", "верно или неверно", "правда или ложь", "так чи ні"
                 + '|((?:true|richtig|wahr|верно|правда|так|правильно)\\s*(?:/|-|\\s(?:or|oder|или|чи|або)\\s)\\s*'
-                + '(?:false|falsch|неверно|ложь|неправда|ні|неправильно)))'
+                + '(?:false|falsch|неверно|ложь|неправда|ні|неправильно))'
+                // "Lückentext", "mit Lücken", "fill in the gaps", "gap fill", "с пропусками"
+                + '|(lücken(?:text)?\\p{L}*|fill[\\s-]?in[\\s-]?the[\\s-]?(?:gaps?|blanks?)|gap[\\s-]?fill(?:ing)?'
+                + '|cloze|пропуск\\p{L}*))'
                 + '(?:[\\s-]+(?:fragen|questions?|вопрос\\p{L}*|питан\\p{L}*))?-?',
                 'iu'
             ).exec(t);
             if (tp) {
-                types = [tp[1] ? 'multiple_choice' : tp[2] ? 'single_choice' : 'true_false'];
+                types = [tp[1] ? 'multiple_choice' : tp[2] ? 'single_choice' : tp[3] ? 'true_false' : 'gap_fill'];
                 // Removed before the intent check: "Mach mir ein Multiple-Choice-Quiz" -> "Mach mir ein Quiz".
                 t = t.replace(tp[0], ' ').replace(/\s+/g, ' ').trim();
             }

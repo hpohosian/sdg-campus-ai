@@ -17,7 +17,6 @@ page source does not give the answers away.
 
 import asyncio
 import json
-import random
 import re
 
 from chatbot.quiz.generator import QuizGenerationError, QuizGenerator
@@ -26,9 +25,12 @@ from chatbot.quiz.schemas import (
     QUESTION_TYPES,
     Quiz,
     QuizQuestion,
+    GAP_MARK,
     QuizScope,
     check_answer,
+    fill_gaps,
     normalise_types,
+    shuffle_options,
 )
 from chatbot.repositories.message_repository import MessageRepository
 from chatbot.repositories.quiz_repository import QuizRepository
@@ -131,11 +133,18 @@ def text_for_llm(message, answers: list | None = None) -> str:
                 line = f"{i + 1}. (multiple choice) {q.question} — right answers: {right}"
             elif q.type == "true_false":
                 line = f"{i + 1}. (true or false?) {q.question} — right answer: {right}"
+            elif q.type == "gap_fill":
+                line = (f"{i + 1}. (fill in the gaps) {GAP_MARK.sub('___', q.question)} — right: "
+                        f"{fill_gaps(q, q.correct)}")
             else:
                 line = f"{i + 1}. {q.question} — right answer: {right}"
             answer = by_index.get(i)
             if answer is not None:
-                chosen = "; ".join(q.options[c] for c in json.loads(answer.answer) if 0 <= c < len(q.options))
+                given = json.loads(answer.answer)
+                if q.type == "gap_fill":
+                    chosen = fill_gaps(q, given)
+                else:
+                    chosen = "; ".join(q.options[c] for c in given if 0 <= c < len(q.options))
                 line += f" — student answered: {chosen} ({'right' if answer.is_correct else 'WRONG'})"
             if q.explanation:
                 line += f" — explanation: {q.explanation}"
@@ -153,6 +162,7 @@ def text_for_llm(message, answers: list | None = None) -> str:
 _TRANSLATE_QUIZ_PROMPT = """Translate every string of the JSON array into {language}.
 They are one quiz question, its answer options and its explanation, for students.
 Keep names, technical terms, abbreviations and numbers as they are; keep the meaning exact, so the right option stays right.
+Gaps written {{1}}, {{2}} stay exactly as they are; the options are then the words for these gaps: translate them so they fit the gaps.
 Answer with JSON only: {{"t": [...]}} with exactly {count} strings, in the same order."""
 
 
@@ -328,7 +338,13 @@ class QuizService:
         if not 0 <= question_index < len(quiz.questions):
             raise QuizError("bad_question", "No such question")
         question = quiz.questions[question_index]
-        answer = sorted({int(a) for a in answer})
+        if question.type == "gap_fill":
+            # One word per gap, in gap order.
+            answer = [int(a) for a in answer]
+            if len(answer) != len(question.correct) or len(set(answer)) != len(answer):
+                raise QuizError("bad_answer", "Fill every gap with a different word")
+        else:
+            answer = sorted({int(a) for a in answer})
         if not answer or any(a < 0 or a >= len(question.options) for a in answer):
             raise QuizError("bad_answer", "Choose one of the options")
         if question.type == "single_choice" and len(answer) != 1:
@@ -356,7 +372,7 @@ class QuizService:
         if not wrong:
             raise QuizError("no_mistakes", "No wrong answers in this quiz")
 
-        questions = [self._reshuffle(quiz.questions[i]) for i in wrong if i < len(quiz.questions)]
+        questions = [shuffle_options(quiz.questions[i]) for i in wrong if i < len(quiz.questions)]
         new_quiz = quiz.model_copy(update={"questions": questions})
 
         thread = self.message_repo.get_active_thread(session_id)
@@ -389,17 +405,6 @@ class QuizService:
             return None
         cached = self.translation_repo.get(message.id, session.language)
         return cached.content if cached else None
-
-    @staticmethod
-    def _reshuffle(question: QuizQuestion) -> QuizQuestion:
-        if question.type == "true_false":
-            return question   # always "true" first, "false" second
-        order = list(range(len(question.options)))
-        random.shuffle(order)
-        return question.model_copy(update={
-            "options": [question.options[i] for i in order],
-            "correct": sorted(order.index(c) for c in question.correct),
-        })
 
     @staticmethod
     def _chat_text(thread) -> str:

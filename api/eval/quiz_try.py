@@ -34,7 +34,7 @@ async def main() -> None:
     p.add_argument("--chat", default=None, help="chat text -> scope 'chat'")
     p.add_argument("--out", default="", help="save the quiz JSON to this file")
     p.add_argument("--types", nargs="*", default=None,
-                   help="single_choice multiple_choice true_false (default: Mixed)")
+                   help="single_choice multiple_choice true_false gap_fill (default: Mixed)")
     args = p.parse_args()
 
     load_env_file()
@@ -44,6 +44,7 @@ async def main() -> None:
     from rag.retriever import Retriever
     from rag.vector_store import VectorStore
     from chatbot.quiz.generator import QuizGenerator
+    from chatbot.quiz.schemas import fill_gaps
 
     store = VectorStore(embedding_model=EmbeddingModel())
     generator = QuizGenerator(
@@ -66,7 +67,9 @@ async def main() -> None:
     for n, q in enumerate(quiz.questions, 1):
         print(f"{n}. [{q.type}] {q.question}")
         for i, option in enumerate(q.options):
-            print(f"   {'*' if i in q.correct else ' '} {'ABCDE'[i]}) {option}")
+            print(f"   {'*' if i in q.correct else ' '} {'ABCDEF'[i]}) {option}")
+        if q.type == "gap_fill":
+            print("   = " + fill_gaps(q, q.correct))
         print(f"   -> {q.explanation}")
         print(f"   source: {q.source}" + (f" (page {q.page})" if q.page else "") + "\n")
     if args.out:

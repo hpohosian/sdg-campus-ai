@@ -39,6 +39,7 @@ from chatbot.quiz.schemas import (
     QuizQuestion,
     QuizScope,
     normalise_types,
+    shuffle_options,
     true_false_options,
 )
 from rag.retriever import Retriever
@@ -59,7 +60,8 @@ TABLE_MAX_CHARS = 4000        # ... tables a bit less (they are dense)
 MIN_BLOCK_CHARS = 200         # too short to ask something sensible about
 # Several types chosen ("Mixed" = all): questions are split by these weights.
 # All three types: 5 -> 2 single, 2 multiple, 1 true/false; 10 -> 5, 3, 2.
-TYPE_WEIGHTS = {"single_choice": 1.0, "multiple_choice": 0.75, "true_false": 0.5}
+# All four types: 5 -> 2 single, 1 multiple, 1 true/false, 1 gap fill; 10 -> 3, 3, 2, 2.
+TYPE_WEIGHTS = {"single_choice": 1.0, "multiple_choice": 0.75, "true_false": 0.5, "gap_fill": 0.6}
 
 # "laut Block 2", "(Block 3)", "according to block 1", "в блоке 2", "согласно блоку 4" ...
 # The model sometimes cites our internal block numbers; the student has no
@@ -116,6 +118,14 @@ TYPE_RULES = {
         'of the true_false statements true and half false. "explanation": what is actually right, also when the '
         "statement is true."
     ),
+    "gap_fill": (
+        '- "gap_fill": "question" is ONE sentence close to the block with 1 or 2 gaps (at most 3), written {1}, {2} '
+        "in order. A gap stands for a key term, name or number of the block (1-3 words), never for a filler word. "
+        '"answers": the right words for the gaps, in order. "distractors": 2-4 wrong words of the SAME kind (other '
+        "terms, names or numbers from the material) that fit the gap grammatically just as well (same article, case, "
+        "number), so grammar does not give the answer away. A right word must not appear anywhere else in the "
+        'sentence. No "options", no "correct".'
+    ),
     "multiple_choice": (
         '- "multiple_choice": exactly 5 options, 2 or 3 of them are correct (vary it between questions). '
         "Every correct option must be fully true according to the block on its own; every other option clearly "
@@ -126,6 +136,8 @@ TYPE_RULES = {
 }
 
 TYPE_EXAMPLES = {
+    "gap_fill": ('{"type": "gap_fill", "question": "... {1} ... {2} ...", "answers": ["...", "..."], '
+                 '"distractors": ["...", "...", "..."], "explanation": "...", "block": 4}'),
     "true_false": '{"type": "true_false", "question": "...", "answer": false, "explanation": "...", "block": 3}',
     "single_choice": ('{"type": "single_choice", "question": "...", "options": ["...", "...", "...", "..."], '
                       '"correct": [0], "explanation": "...", "block": 1}'),
@@ -414,8 +426,16 @@ class QuizGenerator:
                     if not isinstance(answer, bool):
                         raise ValueError(f"true_false without answer true/false: {answer!r}")
                     item = {**item, "options": true_false_options(language), "correct": [0 if answer else 1]}
+                elif qtype == "gap_fill":
+                    # {"answers": [...], "distractors": [...]} -> word bank + right word per gap.
+                    answers = [str(a) for a in item.get("answers") or []]
+                    distractors = [str(d) for d in item.get("distractors") or []]
+                    item = {**item, "options": answers + distractors, "correct": list(range(len(answers)))}
                 correct = item.get("correct")
-                correct = sorted({int(c) for c in correct}) if isinstance(correct, list) else [int(correct)]
+                if qtype == "gap_fill":
+                    correct = [int(c) for c in correct]      # gap order matters
+                else:
+                    correct = sorted({int(c) for c in correct}) if isinstance(correct, list) else [int(correct)]
                 qtype = qtype or ("multiple_choice" if len(correct) > 1 else "single_choice")
                 if qtype == "multiple_choice" and len(correct) == 1 and "single_choice" in allowed:
                     # Only one right option: that is a single-choice question.
@@ -440,17 +460,5 @@ class QuizGenerator:
                 continue
             if chunk:
                 self.question_blocks[question.question] = chunk["text"]
-            out.append(self._shuffle(question))
+            out.append(shuffle_options(question))
         return out
-
-    @staticmethod
-    def _shuffle(question: QuizQuestion) -> QuizQuestion:
-        """Random option order: LLMs put the right answer first far too often."""
-        if question.type == "true_false":
-            return question   # always "true" first, "false" second
-        order = list(range(len(question.options)))
-        random.shuffle(order)
-        return question.model_copy(update={
-            "options": [question.options[i] for i in order],
-            "correct": sorted(order.index(c) for c in question.correct),
-        })
