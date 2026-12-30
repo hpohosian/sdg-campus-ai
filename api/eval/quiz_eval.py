@@ -52,7 +52,7 @@ JUDGE_PROMPT = """You check a multiple-choice quiz question that was written fro
 
 You get the MATERIAL and the QUESTION with its options (A, B, ...). Any number of options may be right. You are NOT told which option is meant to be right.
 If the question asks to put steps in ORDER: give ALL letters in the right order.
-If the question has numbered TERMS (matching): give for each term, in term order, the letter of the description that fits it.
+If the question has numbered TERMS (matching or sorting into groups): give for each term, in term order, the letter of the option (description or group) that fits it; letters may repeat for groups.
 If the question is a sentence with gaps {1}, {2}: give the letters of the words that fill the gaps, IN GAP ORDER (first the letter for {1}).
 If the question is a statement with the options true / false (e.g. "Richtig" / "Falsch"), pick the option that matches the material: "false" also when the statement changes a detail of the material (another number, actor, place).
 
@@ -66,16 +66,24 @@ Answer with JSON only:
 
 GUESS_PROMPT = """You get a quiz question about a university course, WITHOUT the course material.
 
-Pick the option(s) you think are meant to be right, using only the wording of the options and general knowledge. Any number of options may be right. Always pick at least one. For a sentence with gaps {1}, {2}: give one letter per gap, in gap order. For numbered TERMS (matching): one letter per term, in term order. For an ORDER question: all letters in the order you think is right.
+Pick the option(s) you think are meant to be right, using only the wording of the options and general knowledge. Any number of options may be right. Always pick at least one. For a sentence with gaps {1}, {2}: give one letter per gap, in gap order. For numbered TERMS (matching / groups): one letter per term, in term order. For an ORDER question: all letters in the order you think is right.
 
 Answer with JSON only: {"correct": ["B"]}"""
 
 LETTERS = "ABCDEF"
 
 
-def _letters(values, ordered: bool = False) -> list[str]:
-    """["b", "A "] -> ["A", "B"]; gap fill / matching keep the order (one letter per gap / term)."""
+def _order_mode(qtype: str):
+    if qtype == "categorize":
+        return "repeat"
+    return qtype in ("gap_fill", "matching", "ordering")
+
+
+def _letters(values, ordered: bool | str = False) -> list[str]:
+    """["b", "A "] -> ["A", "B"]; gap fill / matching / groups keep the order (one letter per gap / term)."""
     letters = [str(x).strip().upper()[:1] for x in values if str(x).strip()]
+    if ordered == "repeat":
+        return letters                      # sorting into groups: letters repeat
     return list(dict.fromkeys(letters)) if ordered else sorted(set(letters))
 _BLOCK_WORD = re.compile(r"\b(?:block|блок[а-яё]*)\s*\d+", re.IGNORECASE)
 
@@ -97,7 +105,7 @@ async def main() -> None:
     p.add_argument("--concurrency", type=int, default=3)
     p.add_argument("--label", default="")
     p.add_argument("--types", nargs="*", default=None,
-                   help="single_choice multiple_choice true_false gap_fill matching ordering (default: Mixed)")
+                   help="single_choice multiple_choice true_false gap_fill matching ordering categorize (default: Mixed)")
     args = p.parse_args()
 
     load_env_file()
@@ -161,7 +169,7 @@ async def main() -> None:
             )
         try:
             data = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip()))
-            return _letters(data.get("correct", []), ordered=question.type in ("gap_fill", "matching", "ordering"))
+            return _letters(data.get("correct", []), ordered=_order_mode(question.type))
         except (json.JSONDecodeError, AttributeError):
             return []
 
@@ -188,7 +196,7 @@ async def main() -> None:
             seen = set()
             for i, (q, v, g) in enumerate(zip(quiz.questions, verdicts, guesses), 1):
                 marked = [LETTERS[c] for c in q.correct]
-                judged = _letters(v.get("correct", []), ordered=q.type in ("gap_fill", "matching", "ordering"))
+                judged = _letters(v.get("correct", []), ordered=_order_mode(q.type))
                 problems = []
                 if v.get("error"):
                     problems.append(v["error"])
@@ -239,6 +247,7 @@ async def main() -> None:
     gap_fill = [r for r in questions if r["type"] == "gap_fill"]
     matching = [r for r in questions if r["type"] == "matching"]
     ordering = [r for r in questions if r["type"] == "ordering"]
+    categorize = [r for r in questions if r["type"] == "categorize"]
     wrong_key = sum(1 for r in questions if any(p.startswith("WRONG KEY") for p in r["problems"]))
     ambiguous = sum(1 for r in questions if any(p.startswith("ambiguous") for p in r["problems"]))
     unsupported = sum(1 for r in questions if "no option follows from the material" in r["problems"])
@@ -251,19 +260,20 @@ async def main() -> None:
           f"model={settings.QUIZ_MODEL or settings.MISTRAL_MODEL}  judge={judge_model}")
     print("=" * 72)
     print(f"Questions      : {len(questions)} ({len(singles)} single, {len(multiples)} multiple, "
-          f"{len(true_false)} true/false, {len(gap_fill)} gap fill, {len(matching)} matching, {len(ordering)} ordering)   "
+          f"{len(true_false)} true/false, {len(gap_fill)} gap fill, {len(matching)} matching, {len(ordering)} ordering, {len(categorize)} groups)   "
           f"(quizzes failed: {len(failed)})")
     print(f"Key correct    : {key_ok}/{len(questions)} ({100 * key_ok / total:.0f}%)  "
           f"| wrong key {wrong_key} | ambiguous {ambiguous} | not in material {unsupported}")
     for name, group in (("single choice", singles), ("multiple choice", multiples), ("true/false", true_false),
-                        ("gap fill", gap_fill), ("matching", matching), ("ordering", ordering)):
+                        ("gap fill", gap_fill), ("matching", matching), ("ordering", ordering), ("groups", categorize)):
         if group:
             good = sum(1 for r in group if r["judge_correct"] == r["marked"])
             print(f"  {name:<15}: {good}/{len(group)} key correct")
     print(f"About subject  : {len(questions) - off_subject}/{len(questions)}")
     for name, group, chance in (("single choice", singles, "~25%"), ("multiple choice", multiples, "~5%"),
                                 ("true/false", true_false, "~50%"), ("gap fill", gap_fill, "~5-25%"),
-                                ("matching", matching, "~5%"), ("ordering", ordering, "~1-4%")):
+                                ("matching", matching, "~5%"), ("ordering", ordering, "~1-4%"),
+                                ("groups", categorize, "~2-6%")):
         if group:
             n_guess = sum(1 for r in group if r["guessable"])
             print(f"Guessable      : {name}: {n_guess}/{len(group)} ({100 * n_guess / len(group):.0f}%, "
@@ -306,7 +316,7 @@ async def main() -> None:
         "config": {**vars(args), "model": settings.QUIZ_MODEL or settings.MISTRAL_MODEL, "judge": judge_model},
         "summary": {"questions": len(questions), "single_choice": len(singles),
                     "multiple_choice": len(multiples), "true_false": len(true_false),
-                    "gap_fill": len(gap_fill), "matching": len(matching), "ordering": len(ordering), "key_correct": key_ok, "wrong_key": wrong_key,
+                    "gap_fill": len(gap_fill), "matching": len(matching), "ordering": len(ordering), "categorize": len(categorize), "key_correct": key_ok, "wrong_key": wrong_key,
                     "ambiguous": ambiguous, "not_in_material": unsupported, "off_subject": off_subject,
                     "correct_is_longest": longest, "failed_quizzes": len(failed),
                     "guessable": sum(1 for r in questions if r["guessable"])},

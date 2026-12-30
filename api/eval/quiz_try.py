@@ -34,7 +34,7 @@ async def main() -> None:
     p.add_argument("--chat", default=None, help="chat text -> scope 'chat'")
     p.add_argument("--out", default="", help="save the quiz JSON to this file")
     p.add_argument("--types", nargs="*", default=None,
-                   help="single_choice multiple_choice true_false gap_fill matching ordering (default: Mixed)")
+                   help="single_choice multiple_choice true_false gap_fill matching ordering categorize (default: Mixed)")
     args = p.parse_args()
 
     load_env_file()
@@ -70,7 +70,7 @@ async def main() -> None:
             print(f"   {'*' if i in q.correct else ' '} {'ABCDEF'[i]}) {option}")
         if q.type == "gap_fill":
             print("   = " + fill_gaps(q, q.correct))
-        if q.type == "matching":
+        if q.type in ("matching", "categorize"):
             print("   = " + match_pairs(q, q.correct))
         if q.type == "ordering":
             print("   = " + order_text(q, q.correct))

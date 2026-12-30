@@ -38,6 +38,9 @@ that fits none), "correct" the right option for each item IN ITEM ORDER.
 Ordering ("type": "ordering"): "options" are the steps in the (shuffled)
 order shown, "correct" the steps in the right order (a permutation of all
 options); an answer is the student's order.
+Sorting into groups ("type": "categorize"): "options" are the 2 group names,
+"items" the statements to sort (4-6), "correct" the group of each item IN
+ITEM ORDER (groups may repeat, e.g. [0, 1, 1, 0, 1]).
 "type" tells the frontend how to draw a question. Quizzes stored before multiple
 choice existed have no other type and stay valid.
 """
@@ -58,11 +61,18 @@ QuizScope = Literal["chat", "course"]
 
 # Question types the generator can write. The student picks some of them
 # when creating a quiz, or none = "Mixed" (all of them, mixed).
-QuestionType = Literal["single_choice", "multiple_choice", "true_false", "gap_fill", "matching", "ordering"]
-QUESTION_TYPES: tuple[str, ...] = ("single_choice", "multiple_choice", "true_false", "gap_fill", "matching", "ordering")
+QuestionType = Literal[
+    "single_choice", "multiple_choice", "true_false", "gap_fill", "matching", "ordering", "categorize",
+]
+QUESTION_TYPES: tuple[str, ...] = (
+    "single_choice", "multiple_choice", "true_false", "gap_fill", "matching", "ordering", "categorize",
+)
 
 # Types whose answer is a sequence (one option per gap / item / position), not a set.
-ORDERED_TYPES = ("gap_fill", "matching", "ordering")
+ORDERED_TYPES = ("gap_fill", "matching", "ordering", "categorize")
+
+# Sorting into groups: always 2 groups, 4-6 statements, both groups used.
+CATEGORIZE_ITEMS = (4, 6)
 
 # Ordering: how many steps.
 ORDERING_STEPS = (3, 6)
@@ -113,7 +123,8 @@ class QuizQuestion(BaseModel):
     options: list[str] = Field(min_length=2, max_length=6)
     correct: list[int] = Field(min_length=1)
     # Matching only: the terms on the left (options are the descriptions).
-    items: list[str] = Field(default_factory=list, max_length=MATCHING_ITEMS[-1])
+    # Matching / sorting into groups: the terms or statements (options are descriptions / groups).
+    items: list[str] = Field(default_factory=list, max_length=CATEGORIZE_ITEMS[-1])
     explanation: str = Field(default="", max_length=1500)
     # Citation as the chat answers have it: a markdown link to the file,
     # copied from the context label (never invented by the model).
@@ -142,7 +153,8 @@ class QuizQuestion(BaseModel):
 
     @model_validator(mode="after")
     def _check_correct(self):
-        if len(set(self.correct)) != len(self.correct):
+        # Sorting into groups: many statements share a group, so repeats are fine there.
+        if self.type != "categorize" and len(set(self.correct)) != len(self.correct):
             raise ValueError("duplicate index in 'correct'")
         if any(i < 0 or i >= len(self.options) for i in self.correct):
             raise ValueError("'correct' points to an option that does not exist")
@@ -172,8 +184,16 @@ class QuizQuestion(BaseModel):
                 raise ValueError(f"{n} items but {len(self.correct)} right options")
             if not n <= len(self.options) <= n + MATCHING_MAX_EXTRA:
                 raise ValueError(f"matching needs {n} or {n + MATCHING_MAX_EXTRA} options, got {len(self.options)}")
+        elif self.type == "categorize":
+            n = len(self.items)
+            if not CATEGORIZE_ITEMS[0] <= n <= CATEGORIZE_ITEMS[1]:
+                raise ValueError(f"categorize needs {CATEGORIZE_ITEMS[0]}-{CATEGORIZE_ITEMS[1]} statements, got {n}")
+            if len(self.options) != 2:
+                raise ValueError("categorize needs exactly 2 groups")
+            if len(self.correct) != n or set(self.correct) != {0, 1}:
+                raise ValueError("categorize: one group (0 or 1) per statement, both groups used")
         elif self.items:
-            raise ValueError("only matching questions have items")
+            raise ValueError("only matching / categorize questions have items")
         if self.type == "ordering":
             if not ORDERING_STEPS[0] <= len(self.options) <= ORDERING_STEPS[1]:
                 raise ValueError(f"ordering needs {ORDERING_STEPS[0]}-{ORDERING_STEPS[1]} steps")
@@ -234,6 +254,14 @@ def shuffle_options(question: QuizQuestion) -> QuizQuestion:
     """
     if question.type == "true_false":
         return question
+    if question.type == "categorize":
+        # Groups stay as they are; the statements are shuffled (with their groups).
+        order = list(range(len(question.items)))
+        random.shuffle(order)
+        return question.model_copy(update={
+            "items": [question.items[i] for i in order],
+            "correct": [question.correct[i] for i in order],
+        })
     order = list(range(len(question.options)))
     random.shuffle(order)
     # Ordering: never show the steps already in the right order.

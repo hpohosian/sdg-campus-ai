@@ -145,6 +145,8 @@ def text_for_llm(message, answers: list | None = None) -> str:
                 line = f"{i + 1}. (matching) {q.question} — right: {match_pairs(q, q.correct)}"
             elif q.type == "ordering":
                 line = f"{i + 1}. (put in order) {q.question} — right order: {order_text(q, q.correct)}"
+            elif q.type == "categorize":
+                line = f"{i + 1}. (sort into groups) {q.question} — right: {match_pairs(q, q.correct)}"
             else:
                 line = f"{i + 1}. {q.question} — right answer: {right}"
             answer = by_index.get(i)
@@ -152,7 +154,7 @@ def text_for_llm(message, answers: list | None = None) -> str:
                 given = json.loads(answer.answer)
                 if q.type == "gap_fill":
                     chosen = fill_gaps(q, given)
-                elif q.type == "matching":
+                elif q.type in ("matching", "categorize"):
                     chosen = match_pairs(q, given)
                 elif q.type == "ordering":
                     chosen = order_text(q, given)
@@ -173,7 +175,7 @@ def text_for_llm(message, answers: list | None = None) -> str:
 # ─────────────────────────────────────────
 
 _TRANSLATE_QUIZ_PROMPT = """Translate every string of the JSON array into {language}.
-They are one quiz question, its answer options (for a matching question: then its terms) and its explanation, for students.
+They are one quiz question, its answer options (for a matching or sorting question: then its terms / statements) and its explanation, for students.
 Keep names, technical terms, abbreviations and numbers as they are; keep the meaning exact, so the right option stays right.
 Gaps written {{1}}, {{2}} stay exactly as they are; the options are then the words for these gaps: translate them so they fit the gaps.
 Answer with JSON only: {{"t": [...]}} with exactly {count} strings, in the same order."""
@@ -353,7 +355,12 @@ class QuizService:
         if not 0 <= question_index < len(quiz.questions):
             raise QuizError("bad_question", "No such question")
         question = quiz.questions[question_index]
-        if question.type in ORDERED_TYPES:
+        if question.type == "categorize":
+            # One group per statement, in statement order (groups repeat).
+            answer = [int(a) for a in answer]
+            if len(answer) != len(question.correct):
+                raise QuizError("bad_answer", "Sort every statement into a group")
+        elif question.type in ORDERED_TYPES:
             # One word per gap / one description per item, in order.
             answer = [int(a) for a in answer]
             if len(answer) != len(question.correct) or len(set(answer)) != len(answer):

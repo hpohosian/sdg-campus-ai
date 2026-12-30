@@ -64,8 +64,9 @@ MIN_BLOCK_CHARS = 200         # too short to ask something sensible about
 # All four types: 5 -> 2 single, 1 multiple, 1 true/false, 1 gap fill; 10 -> 3, 3, 2, 2.
 # All five types: 5 -> one of each; 10 -> 3 single, 2 multiple, 2 true/false, 2 gap fill, 1 matching.
 # Ordering needs a sequence in the material, so it is rare: from 10 questions on.
+# Ordering / sorting into groups need a sequence / two groups in the material, so they are rare.
 TYPE_WEIGHTS = {"single_choice": 1.0, "multiple_choice": 0.75, "true_false": 0.5, "gap_fill": 0.6, "matching": 0.5,
-                "ordering": 0.3}
+                "ordering": 0.3, "categorize": 0.3}
 
 # "laut Block 2", "(Block 3)", "according to block 1", "в блоке 2", "согласно блоку 4" ...
 # The model sometimes cites our internal block numbers; the student has no
@@ -130,6 +131,13 @@ TYPE_RULES = {
         "number), so grammar does not give the answer away. A right word must not appear anywhere else in the "
         'sentence. No "options", no "correct".'
     ),
+    "categorize": (
+        '- "categorize": "question" is a short instruction ("Is each criterion ecological or social?"). "groups": '
+        "the names of 2 groups that a block describes explicitly (two kinds of criteria, two concepts compared, "
+        '...). "items": 4-6 pairs [statement, 1 or 2]: a short statement (max. 12 words) and the number of its '
+        "group. Every statement belongs clearly to ONE group according to the block, both groups get at least two "
+        'statements, and no statement repeats a group name. No "options", no "correct".'
+    ),
     "ordering": (
         '- "ordering": "question" is a short instruction ("Put the phases of ... in the right order."). "steps": 4 or '
         "5 steps IN THE RIGHT ORDER, taken from a block that states this order explicitly (phases, steps of a "
@@ -154,6 +162,8 @@ TYPE_RULES = {
 }
 
 TYPE_EXAMPLES = {
+    "categorize": ('{"type": "categorize", "question": "...", "groups": ["...", "..."], '
+                   '"items": [["...", 1], ["...", 2], ["...", 2], ["...", 1]], "explanation": "...", "block": 7}'),
     "ordering": ('{"type": "ordering", "question": "...", "steps": ["...", "...", "...", "..."], '
                  '"explanation": "...", "block": 6}'),
     "matching": ('{"type": "matching", "question": "...", "pairs": [["...", "..."], ["...", "..."], ["...", "..."]], '
@@ -453,6 +463,11 @@ class QuizGenerator:
                     answers = [str(a) for a in item.get("answers") or []]
                     distractors = [str(d) for d in item.get("distractors") or []]
                     item = {**item, "options": answers + distractors, "correct": list(range(len(answers)))}
+                elif qtype == "categorize":
+                    # {"groups": [a, b], "items": [[statement, 1|2], ...]} -> options = groups, correct = group per item.
+                    pairs = [p for p in item.get("items") or [] if isinstance(p, (list, tuple)) and len(p) == 2]
+                    item = {**item, "options": [str(g) for g in item.get("groups") or []],
+                            "items": [str(p[0]) for p in pairs], "correct": [int(p[1]) - 1 for p in pairs]}
                 elif qtype == "ordering":
                     # {"steps": [... in the right order]} -> options + correct order (shuffled below).
                     steps = [str(x) for x in item.get("steps") or []]

@@ -28,6 +28,8 @@ def _try_answer(q: dict) -> list[int]:
     """A (usually wrong) answer the API accepts: A+B, A, or words A, B ... for the gaps."""
     if q["type"] == "multiple_choice":
         return [0, 1]
+    if q["type"] == "categorize":
+        return [0] * len(q["items"])
     if q["type"] == "ordering":
         return list(range(len(q["options"])))
     if q["type"] == "matching":
@@ -50,7 +52,7 @@ def main() -> None:
     p.add_argument("--topic", default=None)
     p.add_argument("--lang", default=None)
     p.add_argument("--types", nargs="*", default=None,
-                   help="single_choice multiple_choice true_false gap_fill matching ordering (default: Mixed)")
+                   help="single_choice multiple_choice true_false gap_fill matching ordering categorize (default: Mixed)")
     args = p.parse_args()
 
     load_env_file()
@@ -102,7 +104,8 @@ def main() -> None:
               f"{kinds.count('true_false')} true/false, "
               f"{kinds.count('gap_fill')} gap fill, "
               f"{kinds.count('matching')} matching, "
-              f"{kinds.count('ordering')} ordering), "
+              f"{kinds.count('ordering')} ordering, "
+              f"{kinds.count('categorize')} groups), "
               f"language {quiz['language']}, chat title {created['title']!r}")
 
         leaked = [i for i, q in enumerate(quiz["questions"]) if "correct" in q or "explanation" in q]
